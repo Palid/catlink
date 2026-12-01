@@ -50,7 +50,13 @@ CAMERA_ENTITY_ID = "camera.visual_pro_ultra_eeff_camera"
 SIGN_IN_ENTITY_ID = "switch.catlink_sign_in"
 CREATE_STREAM = "custom_components.catlink.entities.camera.create_stream"
 RECORD = {"entity_id": CAMERA_ENTITY_ID, "filename": "/media/visit.mp4"}
-AUTH_FAILURE = "^Live view for PU Camera failed: stream/query failed: auth error$"
+# Not a code the Aliyun Channel takes for a rejected session, which it would renew.
+AUTH_ERROR = {"code": 403, "message": "auth error"}
+# The Aliyun Channel may append the response code to the reason.
+AUTH_FAILURE = (
+    r"^Live view for PU Camera failed: stream/query failed: auth error"
+    r"( \(code 403\))?$"
+)
 IDLE_TIMEOUT = 0.05
 BACKOFF = 0.2
 PRO_ULTRA = {
@@ -357,7 +363,7 @@ async def test_record_fails_fast_when_the_live_session_cannot_open(
     hass: HomeAssistant, setup_entry, fake_cloud
 ) -> None:
     """Test camera.record raises the Live Session's reason at once, with no Stream."""
-    fake_cloud.stream_query_answer = {"code": 401, "message": "auth error"}
+    fake_cloud.stream_query_answer = AUTH_ERROR
     await setup_entry()
     session = live_session(hass)
 
@@ -397,7 +403,7 @@ async def test_stream_request_answers_with_the_live_session_failure(
     hass: HomeAssistant, setup_entry, fake_cloud, hass_ws_client
 ) -> None:
     """Test the HLS stream request returns the Live Session's failure, not a hang."""
-    fake_cloud.stream_query_answer = {"code": 401, "message": "auth error"}
+    fake_cloud.stream_query_answer = AUTH_ERROR
     await setup_entry()
     client = await hass_ws_client(hass)
 
@@ -429,7 +435,7 @@ async def test_preload_gets_its_stream_and_record_is_still_gated(
 ) -> None:
     """Test startup preload gets its Stream at once, and a later record is refused."""
     fake_cloud.sleep_mode = sleep_mode
-    fake_cloud.stream_query_answer = {"code": 401, "message": "auth error"}
+    fake_cloud.stream_query_answer = AUTH_ERROR
     await turn_on_preload(hass, hass_ws_client)
     hass.set_state(CoreState.starting)
     await setup_entry()
@@ -467,7 +473,7 @@ async def test_camera_added_after_startup_is_gated_despite_preload(
 ) -> None:
     """Test a camera re-added after startup with preload on gates its first record."""
     fake_cloud.sleep_mode = sleep_mode
-    fake_cloud.stream_query_answer = {"code": 401, "message": "auth error"}
+    fake_cloud.stream_query_answer = AUTH_ERROR
     entry = await setup_entry()
     await turn_on_preload(hass, hass_ws_client)
     assert await hass.config_entries.async_reload(entry.entry_id)
@@ -488,7 +494,7 @@ async def test_startup_preload_skips_the_wait_only_once(
     hass: HomeAssistant, setup_entry, fake_cloud, hass_ws_client
 ) -> None:
     """Test only the first Stream request after startup skips the wait, even failed."""
-    fake_cloud.stream_query_answer = {"code": 401, "message": "auth error"}
+    fake_cloud.stream_query_answer = AUTH_ERROR
     await turn_on_preload(hass, hass_ws_client)
     hass.set_state(CoreState.starting)
     await setup_entry()
