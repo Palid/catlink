@@ -7,6 +7,7 @@ Cloud that evicts on demand, and count sign-ins, reauth flows and repairs.
 import asyncio
 import logging
 from unittest.mock import AsyncMock, MagicMock, patch
+from urllib.parse import urlparse
 
 from custom_components.catlink.const import (
     CONF_ACCOUNT_ID,
@@ -17,8 +18,11 @@ from custom_components.catlink.const import (
     CONF_PHONE_IAC,
     DOMAIN,
 )
+from custom_components.catlink.devices.scooper_pro_ultra import ScooperProUltraDevice
 from custom_components.catlink.helpers import SignInPausedError
+from custom_components.catlink.modules import aliyun_channel
 from custom_components.catlink.modules.account import Account
+from custom_components.catlink.modules.aliyun_channel import AliyunSessionExpired
 import pytest
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
@@ -42,6 +46,32 @@ from homeassistant.helpers.update_coordinator import UpdateFailed
 SIGN_IN_ENTITY_ID = "switch.catlink_sign_in"
 PAUSE_STORE_KEY = "catlink/sign_in-pause-entry.json"
 PAUSED = {"version": 1, "data": {"paused": True}}
+GET_PATH = "/thing/properties/get"
+REFRESH_PATH = "/account/checkOrRefreshSession"
+AUTH_ERROR = {"code": 401, "message": "request auth error."}
+REFRESH_REJECTED = {"code": 2401, "message": "refreshToken invalid"}
+ALIYUN_OPEN = {
+    "/living/account/region/get": {
+        "code": 200,
+        "data": {
+            "apiGatewayEndpoint": "gateway.invalid",
+            "oaApiGatewayEndpoint": "oa.invalid",
+        },
+    },
+    "/api/prd/loginbyoauth.json": {
+        "data": {"code": 1, "data": {"loginSuccessResult": {"sid": "s"}}}
+    },
+    "/account/createSessionByAuthCode": {
+        "code": 200,
+        "data": {
+            "identityId": "identity",
+            "iotToken": "iot-tok",
+            "iotTokenExpire": 72000,
+            "refreshToken": "refresh-tok",
+            "refreshTokenExpire": 720000,
+        },
+    },
+}
 
 
 class FakeCloud:
@@ -54,6 +84,8 @@ class FakeCloud:
         self.devices: list[dict] = []
         self.auth_code_times_out = False
         self.evict_after: str | None = None
+        self.aliyun: dict[str, dict] = {}
+        self.auth_codes = 0
 
     async def request(self, method, url, **kwargs):
         """Answer a signed request."""
@@ -75,12 +107,21 @@ class FakeCloud:
             body = {"returnCode": 0, "data": {"deviceInfo": {"iotId": "iot-1"}}}
         elif url.endswith("token/device/info"):
             body = {"returnCode": 0, "data": {"deviceInfo": {"workStatus": "00"}}}
+        elif url.endswith("aliLive/authCode"):
+            self.auth_codes += 1
+            body = {"returnCode": 0, "data": "auth-code"}
         else:
             body = {"returnCode": 0, "data": {}}
         if self.evict_after and url.endswith(self.evict_after):
             self.valid_tokens.clear()
         resp = MagicMock()
         resp.json = AsyncMock(return_value=body)
+        return resp
+
+    async def post(self, url, **kwargs):
+        """Answer an Aliyun gateway request with the body set for its path."""
+        resp = MagicMock()
+        resp.json = AsyncMock(return_value=self.aliyun.get(urlparse(url).path, {}))
         return resp
 
 
@@ -90,6 +131,7 @@ def fake_cloud():
     fake = FakeCloud()
     session = MagicMock()
     session.request = fake.request
+    session.post = fake.post
     with patch(
         "custom_components.catlink.modules.account.aiohttp_client."
         "async_create_clientsession",
@@ -327,6 +369,107 @@ async def test_aliyun_auth_code_failure_while_paused_is_quiet(
 
     mock_reauth.assert_not_called()
     assert fake_cloud.login_count == 0
+
+
+async def test_aliyun_rejection_while_paused_does_not_sign_in(
+    hass: HomeAssistant,
+    enable_custom_integrations,
+    hass_storage,
+    fake_cloud,
+    monkeypatch,
+) -> None:
+    """Test renewing a rejected Aliyun session after the Session ended starts none."""
+    monkeypatch.setattr(aliyun_channel, "REOPEN_COOLDOWN", 0)
+    add_entry(hass)
+    acc = paused_account(hass, token="tok-1")
+    acc._config[CONF_ALIYUN_CLOUD_KEY] = "key"  # noqa: SLF001
+    acc._config[CONF_ALIYUN_CLOUD_SECRET] = "secret"  # noqa: SLF001
+    fake_cloud.valid_tokens.add("tok-1")
+    fake_cloud.aliyun.update(ALIYUN_OPEN)
+    channel = await acc.async_aliyun_channel()
+    await channel.async_open()
+    fake_cloud.valid_tokens.clear()
+    fake_cloud.aliyun[GET_PATH] = AUTH_ERROR
+    fake_cloud.aliyun[REFRESH_PATH] = REFRESH_REJECTED
+
+    with patch(
+        "homeassistant.config_entries.ConfigEntry.async_start_reauth"
+    ) as mock_reauth, pytest.raises(SignInPausedError):
+        await channel.async_get_properties("iot-1")
+
+    mock_reauth.assert_not_called()
+    assert fake_cloud.login_count == 0
+
+
+async def test_aliyun_rejection_with_a_live_session_signs_in_nobody(
+    hass: HomeAssistant,
+    enable_custom_integrations,
+    hass_storage,
+    fake_cloud,
+    monkeypatch,
+) -> None:
+    """Test a reopen after a rejection only asks the live Session for an auth code."""
+    monkeypatch.setattr(aliyun_channel, "REOPEN_COOLDOWN", 0)
+    add_entry(hass)
+    acc = paused_account(hass, token="tok-1")
+    acc.sign_in_paused = False
+    acc._config[CONF_ALIYUN_CLOUD_KEY] = "key"  # noqa: SLF001
+    acc._config[CONF_ALIYUN_CLOUD_SECRET] = "secret"  # noqa: SLF001
+    fake_cloud.valid_tokens.add("tok-1")
+    fake_cloud.aliyun.update(ALIYUN_OPEN)
+    channel = await acc.async_aliyun_channel()
+    await channel.async_open()
+    fake_cloud.aliyun[GET_PATH] = AUTH_ERROR
+    fake_cloud.aliyun[REFRESH_PATH] = REFRESH_REJECTED
+
+    with pytest.raises(AliyunSessionExpired):
+        await channel.async_get_properties("iot-1")
+
+    assert fake_cloud.auth_codes == 2
+    assert fake_cloud.login_count == 0
+
+
+async def test_pro_ultra_failed_aliyun_reopen_does_not_reauth(
+    hass: HomeAssistant,
+    enable_custom_integrations,
+    hass_storage,
+    fake_cloud,
+    monkeypatch,
+    caplog,
+) -> None:
+    """Test a 401 whose reopen cannot get an auth code warns instead of reauthing."""
+    monkeypatch.setattr(aliyun_channel, "REOPEN_COOLDOWN", 0)
+    add_entry(hass)
+    acc = paused_account(hass, token="tok-1")
+    acc.sign_in_paused = False
+    acc._config[CONF_ALIYUN_CLOUD_KEY] = "key"  # noqa: SLF001
+    acc._config[CONF_ALIYUN_CLOUD_SECRET] = "secret"  # noqa: SLF001
+    fake_cloud.valid_tokens.add("tok-1")
+    fake_cloud.aliyun.update(ALIYUN_OPEN)
+    await (await acc.async_aliyun_channel()).async_open()
+    fake_cloud.aliyun[GET_PATH] = AUTH_ERROR
+    fake_cloud.aliyun[REFRESH_PATH] = REFRESH_REJECTED
+    fake_cloud.auth_code_times_out = True
+    device = ScooperProUltraDevice(
+        {
+            "id": "d1",
+            "deviceType": "VISUAL_PRO_ULTRA",
+            "mac": "AA:BB",
+            "deviceName": "PU",
+        },
+        MagicMock(account=acc),
+    )
+
+    with patch(
+        "homeassistant.config_entries.ConfigEntry.async_start_reauth"
+    ) as mock_reauth:
+        await device.update_device_detail()
+
+    mock_reauth.assert_not_called()
+    assert fake_cloud.login_count == 0
+    assert "Aliyun Channel unavailable for PU: request auth error. (code 401)" in (
+        caplog.text
+    )
 
 
 async def test_pro_ultra_aliyun_failure_while_paused_does_not_reauth(
