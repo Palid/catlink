@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+import re
 from unittest.mock import AsyncMock, MagicMock, PropertyMock, patch
 
 from custom_components.catlink.const import (
@@ -33,8 +34,12 @@ from homeassistant.components.camera.webrtc import (
 )
 from homeassistant.components.ffmpeg import get_ffmpeg_manager
 from homeassistant.components.stream import Orientation
-from homeassistant.const import CONF_PASSWORD, STATE_UNAVAILABLE
-from homeassistant.core import HomeAssistant
+from homeassistant.const import (
+    CONF_PASSWORD,
+    EVENT_HOMEASSISTANT_STARTED,
+    STATE_UNAVAILABLE,
+)
+from homeassistant.core import CoreState, HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import entity_platform, entity_registry as er
 from homeassistant.setup import async_setup_component
@@ -44,6 +49,8 @@ from .live_view_fakes import play, until
 CAMERA_ENTITY_ID = "camera.visual_pro_ultra_eeff_camera"
 SIGN_IN_ENTITY_ID = "switch.catlink_sign_in"
 CREATE_STREAM = "custom_components.catlink.entities.camera.create_stream"
+RECORD = {"entity_id": CAMERA_ENTITY_ID, "filename": "/media/visit.mp4"}
+AUTH_FAILURE = "^Live view for PU Camera failed: stream/query failed: auth error$"
 IDLE_TIMEOUT = 0.05
 BACKOFF = 0.2
 PRO_ULTRA = {
@@ -72,11 +79,12 @@ class FakeCloud:
     """A fake CatLink Cloud and Aliyun gateway counting sign-ins and stream/query."""
 
     def __init__(self) -> None:
-        """Accept the stored token; report the camera switched on."""
+        """Accept the stored token; report the camera on; give no Signalling URL."""
         self.login_count = 0
         self.valid_tokens = {"tok-1"}
         self.sleep_mode = 0
         self.stream_queries = 0
+        self.stream_query_answer = {"code": 200, "data": {}}
 
     async def request(self, method, url, **kwargs):
         """Answer a CatLink Cloud request."""
@@ -100,7 +108,7 @@ class FakeCloud:
         return _response(body)
 
     async def post(self, url, **kwargs):
-        """Answer an Aliyun gateway request; stream/query has no Signalling URL."""
+        """Answer an Aliyun gateway request; stream/query gets stream_query_answer."""
         if url.endswith("/living/account/region/get"):
             body = {
                 "code": 200,
@@ -126,7 +134,7 @@ class FakeCloud:
             body = {"code": 200, "data": {"SleepMode": {"value": self.sleep_mode}}}
         elif url.endswith("/vision/customer/stream/query"):
             self.stream_queries += 1
-            body = {"code": 200, "data": {}}
+            body = self.stream_query_answer
         else:
             body = {"code": 200, "data": {}}
         return _response(body)
@@ -203,6 +211,20 @@ def live_session(hass: HomeAssistant) -> LiveSession:
     return camera_entity(hass)._session
 
 
+async def turn_on_preload(hass: HomeAssistant, hass_ws_client) -> None:
+    """Turn on Home Assistant's Preload stream setting for the Pro Ultra's camera."""
+    assert await async_setup_component(hass, "camera", {})
+    client = await hass_ws_client(hass)
+    await client.send_json_auto_id(
+        {
+            "type": "camera/update_prefs",
+            "entity_id": CAMERA_ENTITY_ID,
+            "preload_stream": True,
+        }
+    )
+    assert (await client.receive_json())["success"]
+
+
 async def test_one_camera_per_pro_ultra(hass: HomeAssistant, setup_entry) -> None:
     """Test the Pro Ultra gets exactly one camera and the Scooper none."""
     entry = await setup_entry()
@@ -254,7 +276,10 @@ async def test_h264_option_leaves_the_stream_component_on_h265(
     session = live_session(hass)
     client = await hass_ws_client(hass)
 
-    with patch(CREATE_STREAM) as create_stream:
+    with (
+        patch.object(LiveSession, "async_ensure_ready"),
+        patch(CREATE_STREAM) as create_stream,
+    ):
         create_stream.return_value.start = AsyncMock()
         create_stream.return_value.stop = AsyncMock()
         create_stream.return_value.endpoint_url.return_value = "/api/hls/t/m.m3u8"
@@ -326,6 +351,185 @@ async def test_switched_off_camera_refuses_to_stream(
         await async_get_stream_source(hass, CAMERA_ENTITY_ID)
         == live_session(hass).rtsp_url
     )
+
+
+async def test_record_fails_fast_when_the_live_session_cannot_open(
+    hass: HomeAssistant, setup_entry, fake_cloud
+) -> None:
+    """Test camera.record raises the Live Session's reason at once, with no Stream."""
+    fake_cloud.stream_query_answer = {"code": 401, "message": "auth error"}
+    await setup_entry()
+    session = live_session(hass)
+
+    with (
+        patch(CREATE_STREAM) as create_stream,
+        pytest.raises(HomeAssistantError, match=AUTH_FAILURE),
+    ):
+        async with asyncio.timeout(5):
+            await hass.services.async_call("camera", "record", RECORD, blocking=True)
+
+    create_stream.assert_not_called()
+    assert fake_cloud.stream_queries == 1
+    assert session._runner is None
+    assert not session.streaming
+
+
+async def test_record_refuses_a_switched_off_camera_without_a_live_session(
+    hass: HomeAssistant, setup_entry, fake_cloud
+) -> None:
+    """Test camera.record on a switched-off camera fails at once and opens nothing."""
+    fake_cloud.sleep_mode = 1
+    await setup_entry()
+
+    with (
+        patch.object(LiveSession, "async_ensure_ready") as ensure_ready,
+        patch(CREATE_STREAM) as create_stream,
+        pytest.raises(HomeAssistantError, match="^PU Camera is switched off$"),
+    ):
+        await hass.services.async_call("camera", "record", RECORD, blocking=True)
+
+    ensure_ready.assert_not_called()
+    create_stream.assert_not_called()
+    assert fake_cloud.stream_queries == 0
+
+
+async def test_stream_request_answers_with_the_live_session_failure(
+    hass: HomeAssistant, setup_entry, fake_cloud, hass_ws_client
+) -> None:
+    """Test the HLS stream request returns the Live Session's failure, not a hang."""
+    fake_cloud.stream_query_answer = {"code": 401, "message": "auth error"}
+    await setup_entry()
+    client = await hass_ws_client(hass)
+
+    with patch(CREATE_STREAM) as create_stream:
+        await client.send_json_auto_id(
+            {"type": "camera/stream", "entity_id": CAMERA_ENTITY_ID}
+        )
+        async with asyncio.timeout(5):
+            msg = await client.receive_json()
+
+    assert msg["error"]["code"] == "start_stream_failed"
+    assert re.match(AUTH_FAILURE, msg["error"]["message"])
+    create_stream.assert_not_called()
+    assert fake_cloud.stream_queries == 1
+
+
+@pytest.mark.parametrize(
+    ("sleep_mode", "refusal"),
+    [(1, "^PU Camera is switched off$"), (0, AUTH_FAILURE)],
+    ids=["switched_off", "live_session_fails"],
+)
+async def test_preload_gets_its_stream_and_record_is_still_gated(
+    hass: HomeAssistant,
+    setup_entry,
+    fake_cloud,
+    hass_ws_client,
+    sleep_mode: int,
+    refusal: str,
+) -> None:
+    """Test startup preload gets its Stream at once, and a later record is refused."""
+    fake_cloud.sleep_mode = sleep_mode
+    fake_cloud.stream_query_answer = {"code": 401, "message": "auth error"}
+    await turn_on_preload(hass, hass_ws_client)
+    hass.set_state(CoreState.starting)
+    await setup_entry()
+
+    with patch(CREATE_STREAM) as create_stream:
+        stream = create_stream.return_value
+        stream.start = AsyncMock()
+        stream.stop = AsyncMock()
+        stream.async_record = AsyncMock()
+        hass.set_state(CoreState.running)
+        hass.bus.async_fire(EVENT_HOMEASSISTANT_STARTED)
+        await hass.async_block_till_done()
+        assert fake_cloud.stream_queries == 0
+        with pytest.raises(HomeAssistantError, match=refusal):
+            await hass.services.async_call("camera", "record", RECORD, blocking=True)
+
+    create_stream.assert_called_once()
+    stream.start.assert_awaited_once()
+    assert camera_entity(hass).stream is stream
+    stream.async_record.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("sleep_mode", "refusal"),
+    [(1, "^PU Camera is switched off$"), (0, AUTH_FAILURE)],
+    ids=["switched_off", "live_session_fails"],
+)
+async def test_camera_added_after_startup_is_gated_despite_preload(
+    hass: HomeAssistant,
+    setup_entry,
+    fake_cloud,
+    hass_ws_client,
+    sleep_mode: int,
+    refusal: str,
+) -> None:
+    """Test a camera re-added after startup with preload on gates its first record."""
+    fake_cloud.sleep_mode = sleep_mode
+    fake_cloud.stream_query_answer = {"code": 401, "message": "auth error"}
+    entry = await setup_entry()
+    await turn_on_preload(hass, hass_ws_client)
+    assert await hass.config_entries.async_reload(entry.entry_id)
+    await hass.async_block_till_done()
+    assert camera_entity(hass).stream is None
+
+    with (
+        patch(CREATE_STREAM) as create_stream,
+        pytest.raises(HomeAssistantError, match=refusal),
+    ):
+        async with asyncio.timeout(5):
+            await hass.services.async_call("camera", "record", RECORD, blocking=True)
+
+    create_stream.assert_not_called()
+
+
+async def test_startup_preload_skips_the_wait_only_once(
+    hass: HomeAssistant, setup_entry, fake_cloud, hass_ws_client
+) -> None:
+    """Test only the first Stream request after startup skips the wait, even failed."""
+    fake_cloud.stream_query_answer = {"code": 401, "message": "auth error"}
+    await turn_on_preload(hass, hass_ws_client)
+    hass.set_state(CoreState.starting)
+    await setup_entry()
+    hass.set_state(CoreState.running)
+    entity = camera_entity(hass)
+    unavailable = HomeAssistantError("Stream integration is not set up.")
+
+    with patch(CREATE_STREAM, side_effect=unavailable) as create_stream:
+        with pytest.raises(HomeAssistantError, match="^Stream integration is not"):
+            await entity.async_create_stream()
+        with pytest.raises(HomeAssistantError, match=AUTH_FAILURE):
+            await entity.async_create_stream()
+
+    create_stream.assert_called_once()
+    assert entity.stream is None
+    assert fake_cloud.stream_queries == 1
+
+
+async def test_every_stream_request_waits_for_the_live_session(
+    hass: HomeAssistant, setup_entry
+) -> None:
+    """Test a Stream already held is handed out only once its Live Session opens."""
+    await setup_entry()
+    entity = camera_entity(hass)
+    failure = live_view.LiveViewError("stream/query failed: auth error")
+
+    with (
+        patch.object(
+            LiveSession, "async_ensure_ready", side_effect=[None, failure]
+        ) as ensure_ready,
+        patch(CREATE_STREAM) as create_stream,
+    ):
+        create_stream.return_value.stop = AsyncMock()
+        stream = await entity.async_create_stream()
+        with pytest.raises(HomeAssistantError, match=AUTH_FAILURE):
+            await entity.async_create_stream()
+
+    assert stream is create_stream.return_value
+    assert entity.stream is stream
+    create_stream.assert_called_once()
+    assert ensure_ready.await_count == 2
 
 
 class FakeWebRtcProvider(CameraWebRTCProvider):

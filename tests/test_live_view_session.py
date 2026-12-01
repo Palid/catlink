@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import gc
 from ipaddress import IPv4Address, IPv6Address
 import json
 import logging
@@ -19,7 +20,9 @@ from custom_components.catlink.const import (
     CONF_PHONE_IAC,
 )
 from custom_components.catlink.modules.account import Account
+from custom_components.catlink.modules.aliyun_channel import AliyunRequestFailed
 from custom_components.catlink.modules.live_view import sdp, session as live
+from custom_components.catlink.modules.live_view.ice import IceAgent
 from custom_components.catlink.modules.live_view.rtsp import RtspServer
 from custom_components.catlink.modules.live_view.session import LiveSession
 import pytest
@@ -55,6 +58,7 @@ from .live_view_fakes import (
 LOSS_TIMEOUT = 0.3
 IDLE_TIMEOUT = 0.4
 BACKOFF = 0.25
+SLOW_STOP = 0.5
 FRAME_INTERVAL = 0.02
 GOP = 10
 CHUNK = 20
@@ -244,6 +248,47 @@ class FlakyChannel(FakeChannel):
         return self.answer
 
 
+class RejectingChannel(FakeChannel):
+    """A channel whose gateway rejects stream/query with an auth error."""
+
+    def __init__(self, signalling: CameraSignalling, answered: int = 0) -> None:
+        """Answer the first answered calls, then reject every one."""
+        super().__init__(signalling)
+        self.answered = answered
+
+    async def async_request(self, path: str, api_ver: str, params: dict) -> dict:
+        """Answer while answers remain; otherwise record the call and reject it."""
+        if len(self.calls) < self.answered:
+            return await super().async_request(path, api_ver, params)
+        self.calls.append((path, api_ver, params))
+        raise AliyunRequestFailed("auth error")
+
+
+class StalledChannel(FakeChannel):
+    """A channel whose stream/query answers nothing until released, then rejects."""
+
+    def __init__(self, signalling: CameraSignalling) -> None:
+        """Hold every call until release is set."""
+        super().__init__(signalling)
+        self.release = asyncio.Event()
+
+    async def async_request(self, path: str, api_ver: str, params: dict) -> dict:
+        """Record the call, wait for the release, then reject it."""
+        self.calls.append((path, api_ver, params))
+        await self.release.wait()
+        raise AliyunRequestFailed("auth error")
+
+
+class CrashingChannel(FakeChannel):
+    """A channel failing in a way the Live Session does not expect."""
+
+    async def async_request(self, path: str, api_ver: str, params: dict) -> dict:
+        """Record the call and the runner making it, then crash."""
+        self.calls.append((path, api_ver, params))
+        self.runner = asyncio.current_task()
+        raise RuntimeError("unexpected")
+
+
 class FakeDevice:
     """A camera Device: its ids, its SleepMode predicate and its Account."""
 
@@ -375,6 +420,22 @@ async def start_session(hass: HomeAssistant, signalling: CameraSignalling):
     yield _start
     for session in sessions:
         await session.async_stop()
+
+
+@pytest.fixture
+def stopping():
+    """Hold each ICE agent's stop as unanswered commands do; return its start Event."""
+    started = asyncio.Event()
+    stop = IceAgent.stop
+
+    async def slow_stop(agent: IceAgent) -> None:
+        """Signal the start of the stop, then stop late."""
+        started.set()
+        await asyncio.sleep(SLOW_STOP)
+        await stop(agent)
+
+    with patch.object(IceAgent, "stop", slow_stop):
+        yield started
 
 
 @pytest.fixture
@@ -758,3 +819,235 @@ async def test_odd_stream_query_answer_is_an_open_failure(
     assert device.warnings == [
         "Live view for Pro Ultra d1 failed: stream/query returned no Signalling URL"
     ]
+
+
+async def test_ensure_ready_raises_the_first_failure_without_retrying(
+    start_session, signalling: CameraSignalling
+) -> None:
+    """Callers share one failed attempt and get its reason; nothing retries."""
+    channel = RejectingChannel(signalling)
+    device = device_with(channel)
+    session = await start_session(device)
+
+    results = await asyncio.gather(
+        session.async_ensure_ready(),
+        session.async_ensure_ready(),
+        return_exceptions=True,
+    )
+    await asyncio.sleep(IDLE_TIMEOUT + 2 * BACKOFF)
+
+    assert [type(result) for result in results] == [live.LiveViewError] * 2
+    assert {str(result) for result in results} == {"stream/query failed: auth error"}
+    assert channel.calls == [stream_query("IOT-d1")]
+    assert device.warnings == [
+        "Live view for Pro Ultra d1 failed: stream/query failed: auth error"
+    ]
+    assert session._runner is None
+    assert not session.streaming
+
+
+async def test_ensure_ready_on_a_switched_off_camera_queries_nothing(
+    start_session,
+    channel: FakeChannel,
+    device: FakeDevice,
+    signalling: CameraSignalling,
+) -> None:
+    """While SleepMode is 1, ensure-ready raises at once without a stream/query."""
+    device.camera_off = True
+    session = await start_session(device)
+
+    with pytest.raises(live.LiveViewError, match="^The camera is switched off$"):
+        await session.async_ensure_ready()
+
+    assert channel.calls == []
+    assert signalling.query_strings == []
+    assert session._runner is None
+
+
+async def test_ensure_ready_holds_the_session_for_the_next_reader(
+    start_session,
+    channel: FakeChannel,
+    device: FakeDevice,
+    signalling: CameraSignalling,
+    connect,
+) -> None:
+    """Media flows once ensure-ready returns, and a reader soon after reuses it."""
+    session = await start_session(device)
+
+    await session.async_ensure_ready()
+    assert session.streaming
+    assert session.last_keyframe == signalling.cameras[0].keyframe
+    await asyncio.sleep(IDLE_TIMEOUT / 2)
+    reader = await play(connect, session.rtsp_url)
+
+    assert (await keyframe_and_audio(reader))[0] == VPS
+    assert channel.calls == [stream_query("IOT-d1")]
+    assert len(signalling.cameras) == 1
+
+
+async def test_ensure_ready_without_a_reader_closes_after_the_idle_timeout(
+    start_session, device: FakeDevice, signalling: CameraSignalling
+) -> None:
+    """A Live Session that no reader takes up closes after the idle timeout."""
+    session = await start_session(device)
+
+    await session.async_ensure_ready()
+    await asyncio.sleep(IDLE_TIMEOUT / 2)
+    assert session.streaming
+    await until(lambda: not session.streaming, IDLE_TIMEOUT + 2)
+
+    assert commands(signalling.cameras[0])[-2:] == ["stopStreaming", "stopP2p"]
+    assert session._runner is None
+
+
+async def test_ensure_ready_callers_share_one_attempt(
+    start_session,
+    channel: FakeChannel,
+    device: FakeDevice,
+    signalling: CameraSignalling,
+) -> None:
+    """Concurrent callers share one stream/query; a later caller returns at once."""
+    session = await start_session(device)
+
+    await asyncio.gather(*(session.async_ensure_ready() for _ in range(3)))
+    async with asyncio.timeout(0.1):
+        await session.async_ensure_ready()
+
+    assert session.streaming
+    assert channel.calls == [stream_query("IOT-d1")]
+    assert len(signalling.cameras) == 1
+
+
+async def test_ensure_ready_restarts_the_idle_timeout(
+    start_session,
+    channel: FakeChannel,
+    device: FakeDevice,
+    signalling: CameraSignalling,
+    connect,
+) -> None:
+    """Ensure-ready on a Live Session its last reader left holds it open again."""
+    session = await start_session(device)
+    reader = await play(connect, session.rtsp_url)
+    await keyframe_and_audio(reader)
+    reader.writer.close()
+    await asyncio.sleep(IDLE_TIMEOUT * 3 / 4)
+
+    await session.async_ensure_ready()
+    await asyncio.sleep(IDLE_TIMEOUT / 2)
+
+    assert session.streaming
+    assert channel.calls == [stream_query("IOT-d1")]
+    assert "stopStreaming" not in commands(signalling.cameras[0])
+
+
+async def test_ensure_ready_cuts_a_readers_backoff_short(
+    start_session, signalling: CameraSignalling, connect
+) -> None:
+    """With a reader backing off after a failure, ensure-ready tries again at once."""
+    channel = FlakyChannel(signalling, 1, {})
+    device = device_with(channel)
+    session = await start_session(device)
+
+    with patch.object(live, "RECONNECT_BACKOFF", 30):
+        reader = await play(connect, session.rtsp_url)
+        await until(lambda: device.warnings)
+        async with asyncio.timeout(3):
+            await session.async_ensure_ready()
+        assert (await keyframe_and_audio(reader))[0] == VPS
+
+    assert channel.calls == [stream_query("IOT-d1")] * 2
+
+
+async def test_stopping_fails_a_waiting_ensure_ready(
+    start_session, signalling: CameraSignalling
+) -> None:
+    """Stopping the Live Session mid-attempt raises to its callers, not a hang."""
+    channel = StalledChannel(signalling)
+    session = await start_session(device_with(channel))
+
+    waiting = asyncio.create_task(session.async_ensure_ready())
+    await until(lambda: channel.calls)
+    await session.async_stop()
+
+    with pytest.raises(live.LiveViewError, match="^The Live Session closed$"):
+        await waiting
+
+
+async def test_ensure_ready_waits_out_the_teardown_of_a_lost_session(
+    start_session, signalling: CameraSignalling, stopping: asyncio.Event
+) -> None:
+    """Ensure-ready while a lost session stops waits for the next attempt's failure."""
+    channel = RejectingChannel(signalling, answered=1)
+    session = await start_session(device_with(channel))
+
+    with patch.object(live, "IDLE_TIMEOUT", 30):
+        await session.async_ensure_ready()
+        signalling.cameras[0].answering = False
+        async with asyncio.timeout(3):
+            await stopping.wait()
+        assert session.streaming
+        with pytest.raises(live.LiveViewError, match="^stream/query failed: auth"):
+            await session.async_ensure_ready()
+
+    assert channel.calls == [stream_query("IOT-d1")] * 2
+
+
+async def test_ensure_ready_waits_out_an_idle_teardown_a_reader_reopens(
+    start_session, signalling: CameraSignalling, connect, stopping: asyncio.Event
+) -> None:
+    """Ensure-ready while an idled-out session stops waits for the reopening attempt."""
+    channel = RejectingChannel(signalling, answered=1)
+    session = await start_session(device_with(channel))
+
+    await session.async_ensure_ready()
+    async with asyncio.timeout(IDLE_TIMEOUT + 2):
+        await stopping.wait()
+    reader = await play(connect, session.rtsp_url)
+    assert session.streaming
+    with pytest.raises(live.LiveViewError, match="^stream/query failed: auth"):
+        await session.async_ensure_ready()
+    reader.writer.close()
+
+    assert channel.calls[:2] == [stream_query("IOT-d1")] * 2
+
+
+async def test_a_failure_nobody_waits_for_is_not_logged_as_lost(
+    start_session, signalling: CameraSignalling
+) -> None:
+    """A failed attempt whose only caller gave up leaves asyncio nothing to report."""
+    channel = StalledChannel(signalling)
+    session = await start_session(device_with(channel))
+    loop = asyncio.get_running_loop()
+    handler = loop.get_exception_handler()
+    reported: list[dict] = []
+    loop.set_exception_handler(lambda _, context: reported.append(context))
+    try:
+        waiting = asyncio.create_task(session.async_ensure_ready())
+        await until(lambda: channel.calls)
+        waiting.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiting
+        channel.release.set()
+        await until(lambda: session._runner is None)
+        gc.collect()
+        await asyncio.sleep(0)
+    finally:
+        loop.set_exception_handler(handler)
+
+    assert reported == []
+
+
+async def test_an_unexpected_error_still_ends_a_waiting_ensure_ready(
+    start_session, signalling: CameraSignalling
+) -> None:
+    """A runner crashing on an unexpected error fails its caller instead of a hang."""
+    channel = CrashingChannel(signalling)
+    session = await start_session(device_with(channel))
+
+    with pytest.raises(live.LiveViewError, match="^The Live Session closed$"):
+        async with asyncio.timeout(2):
+            await session.async_ensure_ready()
+
+    await asyncio.wait({channel.runner})
+    assert isinstance(channel.runner.exception(), RuntimeError)
+    assert session._runner is None

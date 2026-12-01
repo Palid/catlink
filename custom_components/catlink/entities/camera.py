@@ -12,9 +12,11 @@ from homeassistant.components.camera import (
 )
 from homeassistant.components.ffmpeg import get_ffmpeg_manager
 from homeassistant.components.stream import Orientation, Stream, create_stream
+from homeassistant.core import CoreState
+from homeassistant.exceptions import HomeAssistantError
 
 from ..const import _LOGGER, CAMERA_CODEC_H264, CONF_CAMERA_CODEC
-from ..modules.live_view.session import LiveSession
+from ..modules.live_view.session import LiveSession, LiveViewError
 from .base import CatlinkEntity
 
 if TYPE_CHECKING:
@@ -50,9 +52,14 @@ class CatlinkCameraEntity(Camera, CatlinkEntity):
         self._still_lock = asyncio.Lock()
         self._still_keyframe: bytes | None = None
         self._still: bytes | None = None
+        self._startup_preload = False
 
     async def async_added_to_hass(self) -> None:
-        """Start the Live Session's RTSP server, then follow its state."""
+        """Note a due startup preload, start the RTSP server, follow its state."""
+        settings = await get_dynamic_camera_stream_settings(self.hass, self.entity_id)
+        self._startup_preload = (
+            settings.preload_stream and self.hass.state is not CoreState.running
+        )
         await self._session.async_start()
         self.async_on_remove(
             self._session.async_add_listener(self.async_write_ha_state)
@@ -87,16 +94,26 @@ class CatlinkCameraEntity(Camera, CatlinkEntity):
         return f"ffmpeg:{url}#video=h264#audio=copy"
 
     async def async_create_stream(self) -> Stream | None:
-        """Create the stream component's Stream on the H.265 URL, which PyAV can open."""
+        """Wait for media, then give a Stream the H.265 URL, which PyAV can open."""
+        settings = await get_dynamic_camera_stream_settings(self.hass, self.entity_id)
+        startup_preload, self._startup_preload = self._startup_preload, False
+        # Home Assistant's preload at startup catches no error, and needs no media yet.
+        if not (startup_preload and self.stream is None):
+            if not self.is_on:
+                raise HomeAssistantError(f"{self.name} is switched off")
+            try:
+                await self._session.async_ensure_ready()
+            except LiveViewError as exc:
+                raise HomeAssistantError(
+                    f"Live view for {self.name} failed: {exc}"
+                ) from exc
         async with self._stream_lock:
             if self.stream is None:
                 self.stream = create_stream(
                     self.hass,
                     self._session.rtsp_url,
                     options=self.stream_options,
-                    dynamic_stream_settings=await get_dynamic_camera_stream_settings(
-                        self.hass, self.entity_id
-                    ),
+                    dynamic_stream_settings=settings,
                     stream_label=self.entity_id,
                 )
                 self.stream.set_update_callback(self.async_write_ha_state)
