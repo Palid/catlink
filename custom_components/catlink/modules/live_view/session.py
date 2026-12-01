@@ -55,7 +55,9 @@ class LiveSession:
         self._backoff: asyncio.Event | None = None
         self._idle: asyncio.TimerHandle | None = None
         self._streaming = False
+        self._ready = False
         self._keyframe: bytes | None = None
+        self._attempt: asyncio.Future[None] | None = None
         self._listeners: list[Callable[[], None]] = []
 
     @property
@@ -76,6 +78,20 @@ class LiveSession:
     async def async_start(self) -> None:
         """Start the RTSP server, so that rtsp_url can be handed out."""
         await self._rtsp.start()
+
+    async def async_ensure_ready(self) -> None:
+        """Wait for media from one shared attempt; raise LiveViewError if it fails."""
+        if self._ready:
+            if self._idle is not None:
+                self._idle.cancel()
+                self._idle = self._hass.loop.call_later(
+                    IDLE_TIMEOUT, self._idle_expired
+                )
+            return
+        if self._attempt is None:
+            self._attempt = self._hass.loop.create_future()
+            self._follow_demand()
+        await asyncio.shield(self._attempt)
 
     async def async_stop(self) -> None:
         """Stop the RTSP server first, so no reader can reopen it, then close."""
@@ -98,13 +114,23 @@ class LiveSession:
 
         return remove
 
+    @property
+    def _wanted(self) -> bool:
+        """Return whether a reader, or a caller waiting on an attempt, wants media."""
+        return self._readers or self._attempt is not None
+
     @callback
     def _on_demand(self, readers: bool) -> None:
-        """Open on the first reader, cut a backoff short, idle once the last one goes."""
+        """Note whether the RTSP server has readers, then follow the demand."""
         self._readers = readers
+        self._follow_demand()
+
+    @callback
+    def _follow_demand(self) -> None:
+        """Open when media is wanted, cut a backoff short, idle once it is not."""
         if self._backoff is not None:
             self._backoff.set()
-        if readers:
+        if self._wanted:
             if self._idle is not None:
                 self._idle.cancel()
                 self._idle = None
@@ -125,15 +151,17 @@ class LiveSession:
         self._stopping.cancel()
 
     def _end(self) -> asyncio.Task | None:
-        """Forget the runner and the idle timer, and return the runner."""
+        """Fail the attempt, forget the runner and idle timer, and return the runner."""
+        self._ready = False
         if self._idle is not None:
             self._idle.cancel()
             self._idle = None
+        self._settle(LiveViewError("The Live Session closed"))
         runner, self._runner = self._runner, None
         return runner
 
     async def _run(self, previous: asyncio.Task | None) -> None:
-        """Keep media flowing while there are readers, reconnecting with backoff."""
+        """Keep media flowing while it is wanted, reconnecting with backoff."""
         if previous is not None:
             await asyncio.wait({previous})
         delay = RECONNECT_BACKOFF
@@ -143,11 +171,13 @@ class LiveSession:
                 try:
                     agent = await self._connect(lost)
                 except _FAILURES as exc:
-                    self._failed(self._reason(exc))
-                    if not self._readers:
+                    reason = self._reason(exc)
+                    self._failed(reason)
+                    self._settle(LiveViewError(reason))
+                    if not self._wanted:
                         break
                     woken = await self._back_off(delay)
-                    if not self._readers:
+                    if not self._wanted:
                         break
                     delay = (
                         RECONNECT_BACKOFF
@@ -159,13 +189,17 @@ class LiveSession:
                 try:
                     self._device.clear_warning("live_view")
                     self._set_state(True)
+                    self._settle(None)
+                    self._ready = True
+                    self._follow_demand()
                     await lost.wait()
                     _LOGGER.debug("Live view for %s lost the camera", self._device.name)
                 finally:
+                    self._ready = False
                     await agent.stop()
                 self._set_state(False)
                 self._rtsp.discontinuity()
-                if not self._readers:
+                if not self._wanted:
                     break
         finally:
             self._set_state(False)
@@ -302,6 +336,18 @@ class LiveSession:
             "live_view", "Live view for %s failed: %s", self._device.name, reason
         )
         _LOGGER.debug("Live view for %s failed: %s", self._device.name, reason)
+
+    def _settle(self, error: LiveViewError | None) -> None:
+        """Give the callers waiting on the attempt its outcome."""
+        attempt, self._attempt = self._attempt, None
+        if attempt is None:
+            return
+        if error is None:
+            attempt.set_result(None)
+        else:
+            attempt.set_exception(error)
+            # Callers that gave up leave no one to retrieve it, which asyncio logs.
+            attempt.exception()
 
     def _set_state(self, streaming: bool) -> None:
         """Store whether media flows and tell the listeners when it changes."""
