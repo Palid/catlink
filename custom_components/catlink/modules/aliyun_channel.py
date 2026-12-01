@@ -3,9 +3,10 @@
 The flow mirrors PyMammotion's production sequence: a CatLink Cloud authorisation
 code opens an Aliyun IoT session (region lookup, OpenAccount sign-in, then
 createSessionByAuthCode with the OpenAccount session id), which is refreshed
-ahead of expiry and used to read and write a device's Thing Properties. The
-request signature is written here rather than pulled from
-``alibabacloud-iot-api-gateway`` so the integration stays dependency-free.
+ahead of expiry, renewed once when the gateway rejects it, and used to read and
+write a device's Thing Properties. The request signature is written here rather
+than pulled from ``alibabacloud-iot-api-gateway`` so the integration stays
+dependency-free.
 """
 
 from __future__ import annotations
@@ -29,6 +30,7 @@ from ..const import _LOGGER, ALIYUN_DOMAIN
 from ..helpers import SignInPausedError
 
 REFRESH_MARGIN = 3600
+REOPEN_COOLDOWN = 900
 
 _REGION_PATH = "/living/account/region/get"
 _OA_LOGIN_PATH = "/api/prd/loginbyoauth.json"
@@ -37,7 +39,9 @@ _REFRESH_SESSION_PATH = "/account/checkOrRefreshSession"
 _PROPERTIES_GET_PATH = "/thing/properties/get"
 _PROPERTIES_SET_PATH = "/living/thing/properties/set"
 
-_SESSION_EXPIRED_CODES = frozenset({2401, 29003, 460})
+# 401 is the gateway's "request auth error", on which the CatLink app refreshes the
+# session and resends; 2401, 29003 and 460 follow PyMammotion.
+_SESSION_EXPIRED_CODES = frozenset({401, 2401, 29003, 460})
 
 _OA_PLATFORM_THIRD_AUTHCODE = 23
 _OA_SUCCESS_CODES = frozenset({1, 100})
@@ -88,6 +92,12 @@ class AliyunRequestFailed(AliyunError):
         self.message = message
         self.code = code
 
+    def __str__(self) -> str:
+        """Return the message, with the Aliyun response code when there is one."""
+        if self.code is None:
+            return self.message
+        return f"{self.message} (code {self.code})"
+
 
 class AliyunSessionExpired(AliyunRequestFailed):
     """The IoT session was rejected and must be refreshed or reopened."""
@@ -125,6 +135,8 @@ class AliyunChannel:
         self._iot_token_expire = 0
         self._refresh_token_expire = 0
         self._issued_at = 0
+        self._reopen_after = 0.0
+        self._renewals: set[asyncio.Task] = set()
 
     async def async_open(self) -> None:
         """Open a fresh session from a new authorisation code."""
@@ -166,8 +178,37 @@ class AliyunChannel:
     async def _async_request(
         self, path: str, api_ver: str, params: dict, *, authed: bool
     ) -> dict:
-        """Ensure freshness, send a signed request and classify the response."""
+        """Send a signed request; on a session rejection renew and resend once."""
         await self._async_ensure_fresh()
+        issued_at = self._issued_at
+        try:
+            return await self._async_send_checked(path, api_ver, params, authed=authed)
+        except AliyunSessionExpired as exc:
+            rejected = exc
+        # A renewal cut short by its caller would waste the auth code and leave the
+        # rejected session in place for the whole cool-down, so it runs on its own.
+        renewal = asyncio.create_task(self._async_renew(issued_at))
+        self._renewals.add(renewal)
+        renewal.add_done_callback(self._renewal_done)
+        try:
+            renewed = await asyncio.shield(renewal)
+        except AliyunAuthFailed as exc:
+            # A failed reopen must not send the entry to re-authentication.
+            raise rejected from exc
+        if not renewed:
+            raise rejected
+        return await self._async_send_checked(path, api_ver, params, authed=authed)
+
+    def _renewal_done(self, renewal: asyncio.Task) -> None:
+        """Forget a finished renewal and consume its outcome, awaited or not."""
+        self._renewals.discard(renewal)
+        if not renewal.cancelled():
+            renewal.exception()
+
+    async def _async_send_checked(
+        self, path: str, api_ver: str, params: dict, *, authed: bool
+    ) -> dict:
+        """Send a signed request to the gateway and classify the response."""
         payload = await self._async_send(
             self._endpoint, path, api_ver, params, authed=authed
         )
@@ -194,8 +235,25 @@ class AliyunChannel:
             except AliyunSessionExpired:
                 await self._async_open_locked()
 
+    async def _async_renew(self, issued_at: float) -> bool:
+        """Renew a rejected session; return False while a reopen is cooling down."""
+        async with self._refresh_lock:
+            if self._issued_at != issued_at:
+                return True
+            try:
+                await self._async_refresh_locked()
+            except AliyunSessionExpired as exc:
+                # An answer without a code says nothing about the session: no reopen.
+                if exc.code is None:
+                    raise AliyunRequestFailed(exc.message) from exc
+                if time.monotonic() < self._reopen_after:
+                    return False
+                await self._async_open_locked()
+            return True
+
     async def _async_open_locked(self) -> None:
         """Fetch an authorisation code and exchange it for a new session."""
+        self._reopen_after = time.monotonic() + REOPEN_COOLDOWN
         try:
             auth_code = await self._request_auth_code()
         except SignInPausedError:
@@ -298,9 +356,12 @@ class AliyunChannel:
             },
             authed=False,
         )
-        if payload.get("code") != 200:
+        code = payload.get("code")
+        if code is None:
+            raise AliyunSessionExpired("refresh returned no response code")
+        if code != 200:
             raise AliyunSessionExpired(
-                payload.get("message") or "refresh rejected", payload.get("code")
+                payload.get("message") or "refresh rejected", code
             )
         data = payload.get("data") or {}
         if not self._has_session_fields(data):
@@ -319,7 +380,7 @@ class AliyunChannel:
         self._refresh_token = data["refreshToken"]
         self._iot_token_expire = int(data["iotTokenExpire"])
         self._refresh_token_expire = int(data["refreshTokenExpire"])
-        self._issued_at = int(time.time())
+        self._issued_at = time.time()
 
     async def _async_send(
         self, host: str, path: str, api_ver: str, params: dict, *, authed: bool

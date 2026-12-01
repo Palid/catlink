@@ -15,6 +15,7 @@ from custom_components.catlink.models.additional_cfg import AdditionalDeviceConf
 from custom_components.catlink.modules.aliyun_channel import (
     AliyunAuthFailed,
     AliyunRequestFailed,
+    AliyunSessionExpired,
 )
 import pytest
 
@@ -1777,6 +1778,28 @@ class TestScooperProUltraAliyun:
 
         assert result["litterCountdown"] == 14
         assert device.thing_properties == {}
+
+    @pytest.mark.usefixtures("enable_custom_integrations")
+    async def test_rejected_aliyun_read_warns_with_its_code(
+        self, mock_coordinator, sample_pro_ultra_data, caplog
+    ) -> None:
+        """Test a rejected Aliyun read names the gateway's numeric code in its warning."""
+        device = ScooperProUltraDevice(sample_pro_ultra_data, mock_coordinator)
+        mock_coordinator.account.request = AsyncMock(
+            return_value={"data": {"deviceInfo": {"iotId": "IOTID26CHAR26CHAR26CHAR26"}}}
+        )
+        channel = MagicMock()
+        channel.async_get_properties = AsyncMock(
+            side_effect=AliyunSessionExpired("request auth error.", 401)
+        )
+        mock_coordinator.account.async_aliyun_channel = AsyncMock(return_value=channel)
+
+        await device.update_device_detail()
+
+        assert (
+            f"Aliyun Channel unavailable for {device.name}: "
+            "request auth error. (code 401)"
+        ) in caplog.text
 
     @pytest.mark.usefixtures("enable_custom_integrations")
     async def test_update_detail_auth_failure_raises(
