@@ -258,3 +258,44 @@ async def test_request_api_rejects_string_params(
         )
 
     fake_device.coordinator.account.request.assert_not_called()
+
+
+@pytest.mark.usefixtures("enable_custom_integrations")
+async def test_correct_visit_returns_response_data(
+    hass: HomeAssistant, hass_domain_data, fake_device
+) -> None:
+    """correct_visit reaches the Device and returns its result as response data."""
+    await _setup_entry(hass, "13800000001", "entry-1")
+    fake_device.type = "VISUAL_PRO_ULTRA"
+    fake_device.async_correct_visit = AsyncMock(return_value={"confirmed": True})
+    entity = await _add_sensor_entity(hass, fake_device)
+
+    response = await hass.services.async_call(
+        DOMAIN,
+        "correct_visit",
+        {"visit_id": 555, "cat": "Pixel", "kind": "pee"},
+        target={"entity_id": entity.entity_id},
+        blocking=True,
+        return_response=True,
+    )
+
+    fake_device.async_correct_visit.assert_called_once_with("555", "Pixel", "pee")
+    assert response == {entity.entity_id: {"confirmed": True}}
+
+
+@pytest.mark.usefixtures("enable_custom_integrations")
+async def test_correct_visit_rejects_unknown_kind(
+    hass: HomeAssistant, hass_domain_data, fake_device
+) -> None:
+    """A kind other than pee, poop or unknown is rejected by the service schema."""
+    await _setup_entry(hass, "13800000001", "entry-1")
+    entity = await _add_sensor_entity(hass, fake_device)
+
+    with pytest.raises(vol.Invalid):
+        await hass.services.async_call(
+            DOMAIN,
+            "correct_visit",
+            {"visit_id": "555", "cat": "Pixel", "kind": "both"},
+            target={"entity_id": entity.entity_id},
+            blocking=True,
+        )

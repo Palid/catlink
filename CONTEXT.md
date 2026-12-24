@@ -40,6 +40,10 @@ _Avoid_: Appliance, machine, unit
 A pet profile on an Account, for which the cloud reports health and visit data. A Cat is not a Device, even though Home Assistant lists both in its device registry.
 _Avoid_: Pet device, cat device
 
+**Visit**:
+One use of a litter box by a cat, as recorded by the CatLink Cloud, which labels it with the Cat it believes made it. That label can be wrong and the Device owner can correct it.
+_Avoid_: Event, toilet record, log entry
+
 ### Reaching Devices
 
 **CatLink Cloud**:

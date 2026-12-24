@@ -83,6 +83,16 @@ async def async_register_request_api_service(hass: HomeAssistant) -> None:
         {vol.Required("timing_id"): cv.string, vol.Required("enabled"): cv.boolean},
         "async_toggle_timing",
     )
+    platform.async_register_entity_service(
+        "correct_visit",
+        {
+            vol.Required("visit_id"): cv.string,
+            vol.Required("cat"): cv.string,
+            vol.Optional("kind"): vol.In(["pee", "poop", "unknown"]),
+        },
+        "async_correct_visit",
+        supports_response=SupportsResponse.OPTIONAL,
+    )
 
 
 async def async_setup_platform(

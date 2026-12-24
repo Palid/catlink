@@ -489,6 +489,36 @@ class TestCatlinkSensorEntity:
         with pytest.raises(HomeAssistantError, match="only supported on"):
             await entity.async_add_timing("09:30")
 
+    async def test_correct_visit_delegates_to_device(
+        self, hass, mock_coordinator
+    ) -> None:
+        """Test correct_visit dispatches to the Pro Ultra and returns its result."""
+        data = {"id": "ultra1", "deviceType": "VISUAL_PRO_ULTRA"}
+        device = ScooperProUltraDevice(data, mock_coordinator)
+        device.async_correct_visit = AsyncMock(return_value={"confirmed": True})
+        entity = CatlinkSensorEntity("last_log", device, {})
+
+        result = await entity.async_correct_visit("555", "Pixel", "pee")
+
+        assert result == {"confirmed": True}
+        device.async_correct_visit.assert_called_once_with("555", "Pixel", "pee")
+
+    @pytest.mark.parametrize("target", ["device", "cat"])
+    async def test_correct_visit_rejects_other_targets(
+        self, hass, mock_device, mock_coordinator, target
+    ) -> None:
+        """Test correct_visit refuses other device types and Cat sensors."""
+        mock_device.coordinator = mock_coordinator
+        owner = (
+            mock_device
+            if target == "device"
+            else Cat({"id": "7"}, {}, mock_coordinator)
+        )
+        entity = CatlinkSensorEntity("state", owner, {})
+
+        with pytest.raises(HomeAssistantError, match="only supported on"):
+            await entity.async_correct_visit("555", "Pixel", "pee")
+
 
 class TestCatlinkSwitchEntity:
     """Tests for CatlinkSwitchEntity."""

@@ -128,6 +128,7 @@ The Scooper Pro Ultra reports its live status and takes its cleaning commands on
 | Time | `quiet_start`, `quiet_end` (the quiet-mode hours) | CatLink Cloud |
 | Camera | `camera`, live video and sound (see [Camera live view](#camera-live-view)) | set up over the Aliyun Channel, media over your LAN |
 | Service | `catlink.add_timing`, `catlink.update_timing`, `catlink.remove_timing`, `catlink.toggle_timing` (see [Services](#scooper-pro-ultra-schedules)) | CatLink Cloud |
+| Service | `catlink.correct_visit` (see [Services](#correcting-which-cat-made-a-visit)) | CatLink Cloud |
 
 Entity IDs follow the pattern `sensor.visual_pro_ultra_<last 4 of the MAC>_status`.
 
@@ -324,6 +325,53 @@ target:
   entity_id: sensor.visual_pro_ultra_xxxx_schedules
 data:
   time: "09:30"
+```
+
+#### Correcting which cat made a visit
+
+When a Scooper Pro Ultra labels a visit with the wrong cat, `catlink.correct_visit` changes it, as the record correction in the CatLink app does. Target exactly one sensor entity of that Device: a Device or area target fans out to every sensor and sends one correction for each. Only the Device owner can do this.
+
+| Field | Required | Value |
+| --- | --- | --- |
+| `visit_id` | yes | The `id` of a record with `type` 99 in the `logs` attribute of the `last_log` sensor |
+| `cat` | yes | The pet id (the `pet_id` attribute of the Cat's `status` sensor) or the cat's name, in any case |
+| `kind` | no | `pee`, `poop` or `unknown`. Left out, the value already on the visit is kept; needed when the visit is not among the records read |
+
+```yaml
+service: catlink.correct_visit
+target:
+  entity_id: sensor.visual_pro_ultra_xxxx_last_log
+data:
+  visit_id: "123456"
+  cat: Pixel
+response_variable: correction
+```
+
+The response is a mapping keyed by the targeted entity id, so in the example above the fields are read as `correction['sensor.visual_pro_ultra_xxxx_last_log'].confirmed`. Each entry holds `visit_id`, `from_pet_id`, `to_pet_id` and `confirmed`. `confirmed` is `true` when the log, read again, shows the new cat, `false` when it shows another one, and empty when the visit is not among the records read.
+
+The integration reads the latest 10 records of today. A visit outside them can still be submitted, with `from_pet_id` empty unless Home Assistant has seen the visit before; the app says only today's visits can be changed, and whether the CatLink Cloud refuses older ones is not known.
+
+#### The `catlink_visit_reassigned` event
+
+Fired on the Home Assistant event bus when a visit moves to another cat, whether it was corrected with `catlink.correct_visit` or in the phone app. Corrections made in the app are noticed only for visits among the records read, and only for visits Home Assistant has already seen since it started.
+
+| Data | Value |
+| --- | --- |
+| `device_id` | The CatLink id of the Device |
+| `visit_id` | The id of the visit |
+| `time` | The time on the visit record, when known |
+| `from_pet_id`, `from_cat` | The previous cat, when known |
+| `to_pet_id`, `to_cat` | The new cat; the name is empty when the Account has no such cat |
+
+```yaml
+trigger:
+  - platform: event
+    event_type: catlink_visit_reassigned
+action:
+  - service: persistent_notification.create
+    data:
+      message: >-
+        Visit at {{ trigger.event.data.time | default('unknown time', true) }} moved to {{ trigger.event.data.to_cat }}
 ```
 
 ## Does this work without the cloud?

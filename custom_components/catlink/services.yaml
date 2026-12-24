@@ -103,3 +103,38 @@ toggle_timing:
       required: true
       selector:
         boolean:
+
+correct_visit:
+  description: >-
+    Change which cat a visit to a Scooper Pro Ultra is labelled with. Only the
+    Device owner can do this. Target exactly one sensor of the litter box: a
+    Device or area target sends one correction per sensor. The response is keyed
+    by that entity id.
+  target:
+    entity:
+      integration: catlink
+      domain: sensor
+  fields:
+    visit_id:
+      description: Id of the visit, from the logs attribute of the last_log sensor
+      example: "12345"
+      required: true
+      selector:
+        text:
+    cat:
+      description: Pet id or name of the cat that made the visit
+      example: Pixel
+      required: true
+      selector:
+        text:
+    kind:
+      description: >-
+        What the cat did. Left out, the value on the visit is kept; needed for a
+        visit that is not in today's records.
+      example: pee
+      selector:
+        select:
+          options:
+            - pee
+            - poop
+            - unknown
