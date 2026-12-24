@@ -15,7 +15,14 @@ from homeassistant.components.stream import Orientation, Stream, create_stream
 from homeassistant.core import CoreState
 from homeassistant.exceptions import HomeAssistantError
 
-from ..const import _LOGGER, CAMERA_CODEC_H264, CONF_CAMERA_CODEC
+from ..const import (
+    _LOGGER,
+    CAMERA_CODEC_H264,
+    CONF_CAMERA_CODEC,
+    CONF_PRE_ROLL_SECONDS,
+    DEFAULT_PRE_ROLL_SECONDS,
+)
+from ..modules.live_view.clip import async_record_clip, writable_path
 from ..modules.live_view.session import LiveSession, LiveViewError
 from .base import CatlinkEntity
 
@@ -47,7 +54,10 @@ class CatlinkCameraEntity(Camera, CatlinkEntity):
         """Initialize the entity."""
         CatlinkEntity.__init__(self, name, device, option)
         Camera.__init__(self)
-        self._session = LiveSession(self.account.hass, device)
+        self._pre_roll_seconds = self.account.get_config(
+            CONF_PRE_ROLL_SECONDS, DEFAULT_PRE_ROLL_SECONDS
+        )
+        self._session = LiveSession(self.account.hass, device, self._pre_roll_seconds)
         self._stream_lock = asyncio.Lock()
         self._still_lock = asyncio.Lock()
         self._still_keyframe: bytes | None = None
@@ -55,7 +65,7 @@ class CatlinkCameraEntity(Camera, CatlinkEntity):
         self._startup_preload = False
 
     async def async_added_to_hass(self) -> None:
-        """Note a due startup preload, start the RTSP server, follow its state."""
+        """Note a due startup preload, start the session, hold it for a Pre-Roll."""
         settings = await get_dynamic_camera_stream_settings(self.hass, self.entity_id)
         self._startup_preload = (
             settings.preload_stream and self.hass.state is not CoreState.running
@@ -65,6 +75,8 @@ class CatlinkCameraEntity(Camera, CatlinkEntity):
             self._session.async_add_listener(self.async_write_ha_state)
         )
         await super().async_added_to_hass()
+        if self._pre_roll_seconds > 0:
+            self.async_on_remove(self._session.async_hold())
 
     async def async_will_remove_from_hass(self) -> None:
         """Stop the Live Session, its RTSP server and the Stream reading from it."""
@@ -99,14 +111,7 @@ class CatlinkCameraEntity(Camera, CatlinkEntity):
         startup_preload, self._startup_preload = self._startup_preload, False
         # Home Assistant's preload at startup catches no error, and needs no media yet.
         if not (startup_preload and self.stream is None):
-            if not self.is_on:
-                raise HomeAssistantError(f"{self.name} is switched off")
-            try:
-                await self._session.async_ensure_ready()
-            except LiveViewError as exc:
-                raise HomeAssistantError(
-                    f"Live view for {self.name} failed: {exc}"
-                ) from exc
+            await self._async_ensure_ready()
         async with self._stream_lock:
             if self.stream is None:
                 self.stream = create_stream(
@@ -118,6 +123,36 @@ class CatlinkCameraEntity(Camera, CatlinkEntity):
                 )
                 self.stream.set_update_callback(self.async_write_ha_state)
             return self.stream
+
+    async def _async_ensure_ready(self) -> None:
+        """Wait for media; raise with the reason when the camera cannot deliver any."""
+        if not self.is_on:
+            raise HomeAssistantError(f"{self.name} is switched off")
+        try:
+            await self._session.async_ensure_ready()
+        except LiveViewError as exc:
+            raise HomeAssistantError(
+                f"Live view for {self.name} failed: {exc}"
+            ) from exc
+
+    async def async_record_clip(
+        self, filename: str, duration: int, lookback: int
+    ) -> None:
+        """Write the last lookback and the next duration seconds to an MP4 file."""
+        # Before any wait, so that the lookback counts from the call.
+        media = self._session.pre_roll.subscribe(lookback)
+        try:
+            path = await self.hass.async_add_executor_job(
+                writable_path, self.hass, filename
+            )
+            await self._async_ensure_ready()
+            release = self._session.async_hold()
+            try:
+                await async_record_clip(self.hass, media, path, duration)
+            finally:
+                release()
+        finally:
+            media.close()
 
     async def async_camera_image(
         self, width: int | None = None, height: int | None = None

@@ -2,7 +2,9 @@
 
 import asyncio
 import logging
+from pathlib import Path
 import re
+import threading
 from unittest.mock import AsyncMock, MagicMock, PropertyMock, patch
 
 from custom_components.catlink.const import (
@@ -14,6 +16,7 @@ from custom_components.catlink.const import (
     CONF_CAMERA_CODEC,
     CONF_PHONE,
     CONF_PHONE_IAC,
+    CONF_PRE_ROLL_SECONDS,
     DOMAIN,
 )
 from custom_components.catlink.modules.live_view import session as live_view
@@ -44,11 +47,12 @@ from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import entity_platform, entity_registry as er
 from homeassistant.setup import async_setup_component
 
-from .live_view_fakes import play, until
+from .live_view_fakes import keyframe, p_frame, play, until
 
 CAMERA_ENTITY_ID = "camera.visual_pro_ultra_eeff_camera"
 SIGN_IN_ENTITY_ID = "switch.catlink_sign_in"
 CREATE_STREAM = "custom_components.catlink.entities.camera.create_stream"
+RECORD_CLIP = "custom_components.catlink.entities.camera.async_record_clip"
 RECORD = {"entity_id": CAMERA_ENTITY_ID, "filename": "/media/visit.mp4"}
 # Not a code the Aliyun Channel takes for a rejected session, which it would renew.
 AUTH_ERROR = {"code": 403, "message": "auth error"}
@@ -219,6 +223,8 @@ def live_session(hass: HomeAssistant) -> LiveSession:
 
 async def turn_on_preload(hass: HomeAssistant, hass_ws_client) -> None:
     """Turn on Home Assistant's Preload stream setting for the Pro Ultra's camera."""
+    # The client freezes the HTTP routes, which stream adds to when it is set up.
+    assert await async_setup_component(hass, "stream", {})
     assert await async_setup_component(hass, "camera", {})
     client = await hass_ws_client(hass)
     await client.send_json_auto_id(
@@ -808,3 +814,283 @@ async def test_failed_server_start_does_not_break_the_unload(
     await hass.async_block_till_done()
 
     assert "Error while removing entity" not in caplog.text
+
+
+async def record_clip(hass: HomeAssistant, filename: Path, **data) -> None:
+    """Call catlink.record_clip on the Pro Ultra's camera."""
+    async with asyncio.timeout(5):
+        await hass.services.async_call(
+            DOMAIN,
+            "record_clip",
+            {"entity_id": CAMERA_ENTITY_ID, "filename": str(filename), **data},
+            blocking=True,
+        )
+
+
+@pytest.fixture
+def allowed(hass: HomeAssistant, tmp_path: Path) -> Path:
+    """Return a directory Home Assistant may write to."""
+    allowed = tmp_path / "allowed"
+    allowed.mkdir()
+    hass.config.allowlist_external_dirs = {str(allowed)}
+    return allowed
+
+
+def push_seconds(session: LiveSession, seconds: int) -> None:
+    """Push media into the Pre-Roll, a keyframe leading each second."""
+    for index in range(10 * seconds):
+        key = index % 10 == 0
+        session.pre_roll.push_video(keyframe() if key else p_frame(), 100 * index, key)
+
+
+async def test_pre_roll_holds_the_live_session_until_the_unload(
+    hass: HomeAssistant, setup_entry, fake_cloud
+) -> None:
+    """Test the pre-roll option opens a session at once, which the unload lets go."""
+    entry = await setup_entry(**{CONF_PRE_ROLL_SECONDS: 10})
+    session = live_session(hass)
+
+    assert len(session._holds) == 1
+    await until(lambda: fake_cloud.stream_queries)
+
+    assert await hass.config_entries.async_unload(entry.entry_id)
+    assert session._holds == set()
+    assert session._runner is None
+
+
+@pytest.mark.parametrize("options", [{}, {CONF_PRE_ROLL_SECONDS: 0}])
+async def test_without_a_pre_roll_the_camera_stays_on_demand(
+    hass: HomeAssistant, setup_entry, fake_cloud, options: dict
+) -> None:
+    """Test no option, or 0, takes no hold and opens no session."""
+    await setup_entry(**options)
+    session = live_session(hass)
+
+    assert session._holds == set()
+    assert session._runner is None
+    assert fake_cloud.stream_queries == 0
+
+
+async def test_record_clip_refuses_a_path_that_is_not_allowed(
+    hass: HomeAssistant, setup_entry, fake_cloud, allowed: Path
+) -> None:
+    """Test a path outside the allowed directories is refused with no session."""
+    await setup_entry()
+
+    with pytest.raises(HomeAssistantError, match="^Cannot write .* no access to path$"):
+        await record_clip(hass, allowed.parent / "visit.mp4")
+
+    assert fake_cloud.stream_queries == 0
+
+
+async def test_record_clip_refuses_a_switched_off_camera(
+    hass: HomeAssistant, setup_entry, fake_cloud, allowed: Path
+) -> None:
+    """Test a switched-off camera is refused at once, whatever the Pre-Roll holds."""
+    fake_cloud.sleep_mode = 1
+    await setup_entry(**{CONF_PRE_ROLL_SECONDS: 10})
+    push_seconds(live_session(hass), 2)
+
+    with pytest.raises(HomeAssistantError, match="^PU Camera is switched off$"):
+        await record_clip(hass, allowed / "visit.mp4")
+
+    assert list(allowed.iterdir()) == []
+    assert fake_cloud.stream_queries == 0
+
+
+async def test_record_clip_fails_fast_when_the_live_session_cannot_open(
+    hass: HomeAssistant, setup_entry, fake_cloud, allowed: Path
+) -> None:
+    """Test the Live Session's reason is raised at once and nothing is retried."""
+    fake_cloud.stream_query_answer = AUTH_ERROR
+    await setup_entry()
+    session = live_session(hass)
+
+    with pytest.raises(HomeAssistantError, match=AUTH_FAILURE):
+        await record_clip(hass, allowed / "visit.mp4")
+
+    assert list(allowed.iterdir()) == []
+    assert fake_cloud.stream_queries == 1
+    assert session._runner is None
+    assert session.pre_roll._subscriptions == set()
+
+
+@pytest.mark.parametrize(
+    ("pre_roll", "lookback", "expected"), [(3, 1, 1), (3, 60, 3), (0, 60, 0)]
+)
+async def test_record_clip_caps_the_lookback_at_the_pre_roll(
+    hass: HomeAssistant,
+    setup_entry,
+    allowed: Path,
+    pre_roll: int,
+    lookback: int,
+    expected: int,
+) -> None:
+    """Test the clip gets the lookback the Pre-Roll has, from a keyframe, and a hold."""
+    await setup_entry(**{CONF_PRE_ROLL_SECONDS: pre_roll})
+    session = live_session(hass)
+    holds = len(session._holds)
+    clips = []
+
+    async def record(hass, media, path, duration) -> None:
+        """Note what the clip starts with and the holds taken meanwhile."""
+        clips.append((await anext(media), path, duration, len(session._holds)))
+
+    with (
+        patch.object(LiveSession, "async_ensure_ready"),
+        patch(RECORD_CLIP, record),
+    ):
+        push_seconds(session, 6)
+        await record_clip(hass, allowed / "visit.mp4", duration=7, lookback=lookback)
+
+    [(media, path, duration, held)] = clips
+    assert media[0].keyframe
+    assert expected <= (media[-1].position - media[0].position + 100) / 1000
+    assert (media[-1].position - media[0].position) / 1000 < expected + 1
+    assert (path, duration) == (str(allowed / "visit.mp4"), 7)
+    assert held == holds + 1
+    assert len(session._holds) == holds
+    assert session.pre_roll._subscriptions == set()
+
+
+async def test_record_clips_can_overlap(
+    hass: HomeAssistant, setup_entry, allowed: Path
+) -> None:
+    """Test a clip starts while another is still recording."""
+    await setup_entry()
+    both = asyncio.Barrier(2)
+
+    async def record(*args) -> None:
+        """Return once two clips are recording."""
+        await both.wait()
+
+    with (
+        patch.object(LiveSession, "async_ensure_ready"),
+        patch(RECORD_CLIP, record),
+    ):
+        await asyncio.gather(
+            record_clip(hass, allowed / "1.mp4"), record_clip(hass, allowed / "2.mp4")
+        )
+    # Older Home Assistant versions skip this semaphore when one entity is called.
+    assert camera_entity(hass).parallel_updates is None
+
+
+@pytest.mark.parametrize("options", [{}, {CONF_PRE_ROLL_SECONDS: 3}])
+async def test_a_hold_and_a_clip_leave_the_state_to_the_live_session(
+    hass: HomeAssistant, setup_entry, allowed: Path, options: dict
+) -> None:
+    """Test the camera is idle or streaming as media flows, and never recording."""
+    await setup_entry(**options)
+    session = live_session(hass)
+    states = [hass.states.get(CAMERA_ENTITY_ID).state]
+
+    async def record(*args) -> None:
+        """Note the state while the clip records."""
+        states.append(hass.states.get(CAMERA_ENTITY_ID).state)
+
+    with (
+        patch.object(LiveSession, "async_ensure_ready"),
+        patch(RECORD_CLIP, record),
+    ):
+        await record_clip(hass, allowed / "1.mp4")
+        session._set_state(True)
+        states.append(hass.states.get(CAMERA_ENTITY_ID).state)
+        await record_clip(hass, allowed / "2.mp4")
+        session._set_state(False)
+    states.append(hass.states.get(CAMERA_ENTITY_ID).state)
+
+    assert states == [
+        CameraState.IDLE,
+        CameraState.IDLE,
+        CameraState.STREAMING,
+        CameraState.STREAMING,
+        CameraState.IDLE,
+    ]
+
+
+async def test_record_clip_refuses_a_directory(
+    hass: HomeAssistant, setup_entry, fake_cloud, allowed: Path
+) -> None:
+    """Test a filename that is a directory is refused before anything is recorded."""
+    await setup_entry()
+
+    for filename in (allowed, f"{allowed}/new/"):
+        with pytest.raises(HomeAssistantError, match="it is a directory$"):
+            await record_clip(hass, filename)
+
+    assert list(allowed.iterdir()) == []
+    assert fake_cloud.stream_queries == 0
+
+
+async def test_record_clip_resolves_the_directory(
+    hass: HomeAssistant, setup_entry, allowed: Path
+) -> None:
+    """Test two names of one directory give the same path, so clips cannot collide."""
+    await setup_entry()
+    (allowed / "real").mkdir()
+    (allowed / "link").symlink_to(allowed / "real")
+
+    with (
+        patch.object(LiveSession, "async_ensure_ready"),
+        patch(RECORD_CLIP) as record,
+    ):
+        await record_clip(hass, allowed / "real" / "visit.mp4")
+        await record_clip(hass, allowed / "link" / "visit.mp4")
+
+    first, second = (call.args[2] for call in record.await_args_list)
+    assert first == second
+
+
+async def test_unloading_the_entry_completes_a_running_clip(
+    hass: HomeAssistant, setup_entry, allowed: Path
+) -> None:
+    """Test an unload ends a clip at once, long before its duration is up."""
+    entry = await setup_entry(**{CONF_PRE_ROLL_SECONDS: 10})
+    session = live_session(hass)
+    written = []
+
+    async def record(hass, media, path, duration) -> None:
+        """Take media until it ends."""
+        written.extend([m async for batch in media for m in batch])
+
+    with (
+        patch.object(LiveSession, "async_ensure_ready"),
+        patch(RECORD_CLIP, record),
+    ):
+        push_seconds(session, 2)
+        clip = asyncio.create_task(
+            record_clip(hass, allowed / "visit.mp4", duration=600, lookback=10)
+        )
+        await until(lambda: written or session.pre_roll._subscriptions)
+        assert await hass.config_entries.async_unload(entry.entry_id)
+        await clip
+
+    assert len(written) == 20
+    assert session._holds == set()
+    assert session._runner is None
+
+
+async def test_record_clip_during_an_unload_opens_no_session(
+    hass: HomeAssistant, setup_entry, fake_cloud, allowed: Path
+) -> None:
+    """Test a clip whose entity is removed during its path check is refused."""
+    entry = await setup_entry()
+    session = live_session(hass)
+    checking, unloaded = threading.Event(), threading.Event()
+
+    def slow_check(hass, filename: str) -> str:
+        """Allow the path once the entry is unloaded."""
+        checking.set()
+        unloaded.wait(5)
+        return filename
+
+    with patch("custom_components.catlink.entities.camera.writable_path", slow_check):
+        clip = asyncio.create_task(record_clip(hass, allowed / "visit.mp4"))
+        await until(checking.is_set)
+        assert await hass.config_entries.async_unload(entry.entry_id)
+        unloaded.set()
+        with pytest.raises(HomeAssistantError, match="The Live Session closed$"):
+            await clip
+
+    assert fake_cloud.stream_queries == 0
+    assert session._runner is None

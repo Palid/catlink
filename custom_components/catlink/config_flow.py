@@ -44,8 +44,10 @@ from .const import (
     CONF_EMAIL,
     CONF_PHONE,
     CONF_PHONE_IAC,
+    CONF_PRE_ROLL_SECONDS,
     CONF_SWITCH_IDENTIFIER,
     CONF_UPDATE_INTERVAL,
+    DEFAULT_PRE_ROLL_SECONDS,
     DEVICE_SUPPORT_LABELS,
     DOMAIN,
     ERROR_ALIYUN_INVALID,
@@ -579,7 +581,7 @@ class CatlinkOptionsFlowHandler(OptionsFlowWithReload):
     async def async_step_camera(
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
-        """Choose the codec the camera's live view is offered in."""
+        """Choose the camera's live view codec and how much video to keep."""
         if user_input is not None:
             return self.async_create_entry(data={**self._options, **user_input})
 
@@ -598,6 +600,23 @@ class CatlinkOptionsFlowHandler(OptionsFlowWithReload):
                             mode=SelectSelectorMode.LIST,
                             translation_key=CONF_CAMERA_CODEC,
                         )
+                    ),
+                    vol.Required(
+                        CONF_PRE_ROLL_SECONDS,
+                        default=self.config_entry.options.get(
+                            CONF_PRE_ROLL_SECONDS, DEFAULT_PRE_ROLL_SECONDS
+                        ),
+                    ): vol.All(
+                        NumberSelector(
+                            NumberSelectorConfig(
+                                min=0,
+                                max=300,
+                                step=1,
+                                mode=NumberSelectorMode.BOX,
+                                unit_of_measurement="s",
+                            )
+                        ),
+                        vol.Coerce(int),
                     ),
                 }
             ),

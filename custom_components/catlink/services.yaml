@@ -138,3 +138,37 @@ correct_visit:
             - pee
             - poop
             - unknown
+
+record_clip:
+  description: >-
+    Record a Scooper Pro Ultra's camera to an MP4 file, starting with the seconds
+    before the call when the entry's pre-roll option keeps them.
+  target:
+    entity:
+      integration: catlink
+      domain: camera
+  fields:
+    filename:
+      description: Full path of the MP4 file, in a directory Home Assistant may write to
+      example: /media/litter_box/visit.mp4
+      required: true
+      selector:
+        text:
+    duration:
+      description: Seconds to record from the call on
+      default: 30
+      example: 30
+      selector:
+        number:
+          min: 1
+          max: 3600
+          unit_of_measurement: seconds
+    lookback:
+      description: Seconds to include from before the call, at most the pre-roll option
+      default: 0
+      example: 10
+      selector:
+        number:
+          min: 0
+          max: 300
+          unit_of_measurement: seconds

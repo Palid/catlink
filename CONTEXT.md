@@ -65,8 +65,16 @@ _Avoid_: Offline mode, LAN mode, local-network-only
 ### Watching the camera
 
 **Live Session**:
-The on-demand media session between Home Assistant and one Device's camera, negotiated through Signalling and carried only on the LAN. Every viewer and recording of that Device shares it.
+The media session between Home Assistant and one Device's camera, negotiated through Signalling and carried only on the LAN. It is on demand, open while something watches or records, unless a Pre-Roll keeps it open around the clock. Every viewer and recording of that Device shares it.
 _Avoid_: stream, P2P connection, call
+
+**Pre-Roll**:
+The last seconds of a camera's video and sound, held only in memory so that a Clip can start before its trigger.
+_Avoid_: buffer, cache, lookback (the part of the Pre-Roll one Clip asks for)
+
+**Clip**:
+An MP4 file cut from the Pre-Roll and the media that follows it, written only when asked for.
+_Avoid_: recording (what `camera.record` makes), snapshot
 
 **Signalling**:
 The cloud-brokered exchange of offer, answer and candidates that sets up a Live Session. It carries no media.

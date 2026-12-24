@@ -1051,3 +1051,194 @@ async def test_an_unexpected_error_still_ends_a_waiting_ensure_ready(
     await asyncio.wait({channel.runner})
     assert isinstance(channel.runner.exception(), RuntimeError)
     assert session._runner is None
+
+
+async def test_a_hold_opens_the_session_and_outlives_the_idle_timeout(
+    start_session,
+    channel: FakeChannel,
+    device: FakeDevice,
+    signalling: CameraSignalling,
+    connect,
+) -> None:
+    """A hold feeds the Pre-Roll without a reader; its release starts the idle timer."""
+    session = await start_session(device)
+
+    release = session.async_hold()
+    await until(lambda: session.streaming)
+    reader = await play(connect, session.rtsp_url)
+    await keyframe_and_audio(reader)
+    reader.writer.close()
+    await asyncio.sleep(2 * IDLE_TIMEOUT)
+    assert session.streaming
+    batch = await anext(session.pre_roll.subscribe(0))
+    assert batch[0].data == signalling.cameras[0].keyframe
+    assert any(not media.video for media in batch)
+
+    release()
+    await asyncio.sleep(IDLE_TIMEOUT / 2)
+    assert session.streaming
+    await until(lambda: not session.streaming, IDLE_TIMEOUT + 2)
+    assert channel.calls == [stream_query("IOT-d1")]
+
+
+async def test_each_hold_counts_until_its_own_release(
+    start_session, device: FakeDevice
+) -> None:
+    """Releasing one of two holds, even twice, keeps the session open."""
+    session = await start_session(device)
+    first, second = session.async_hold(), session.async_hold()
+    await until(lambda: session.streaming)
+
+    first()
+    first()
+    await asyncio.sleep(2 * IDLE_TIMEOUT)
+    assert session.streaming
+
+    second()
+    await until(lambda: not session.streaming, IDLE_TIMEOUT + 2)
+
+
+async def test_a_held_session_reopens_after_a_loss(
+    start_session, device: FakeDevice, signalling: CameraSignalling
+) -> None:
+    """A subscriber keeps receiving across a loss, resuming at the new keyframe."""
+    session = await start_session(device)
+    session.async_hold()
+    await until(lambda: session.streaming)
+    media = session.pre_roll.subscribe(0)
+    signalling.cameras[0].answering = False
+    await until(lambda: len(signalling.cameras) == 2 and session.streaming, 3)
+    media.close()
+
+    video = [m for batch in [b async for b in media] for m in batch if m.video]
+    positions = [m.position for m in video]
+    assert positions == sorted(set(positions))
+    resumed = [m.data for m in video].index(signalling.cameras[1].keyframe)
+    assert video[resumed - 1].data != video[resumed].data
+    assert positions[resumed] - positions[resumed - 1] >= 1000 * LOSS_TIMEOUT
+
+
+@pytest.mark.parametrize(
+    ("held", "stable", "waits"),
+    [
+        (True, 60, [0, BACKOFF, 2 * BACKOFF]),
+        (True, 0, [0, 0, 0]),
+        (False, 60, [0, 0, 0]),
+    ],
+    ids=["held", "held_and_stable", "reader_only"],
+)
+async def test_a_held_session_backs_off_when_it_keeps_dying_young(
+    start_session,
+    signalling: CameraSignalling,
+    connect,
+    held: bool,
+    stable: int,
+    waits: list[float],
+) -> None:
+    """The first loss reconnects at once; young deaths in a row wait ever longer."""
+    channel = FlakyChannel(signalling, 0, None)
+    session = await start_session(device_with(channel))
+    lost: list[float] = []
+
+    def note_loss() -> None:
+        """Record when streaming ended."""
+        if not session.streaming:
+            lost.append(asyncio.get_running_loop().time())
+
+    session.async_add_listener(note_loss)
+    with patch.object(live, "STABLE_SESSION", stable):
+        if held:
+            session.async_hold()
+        else:
+            await play(connect, session.rtsp_url)
+        for count in range(1, 5):
+            await until(lambda: len(channel.times) == count and session.streaming, 4)
+            signalling.cameras[-1].answering = False
+
+    for wait, ended, queried in zip(waits, lost, channel.times[1:]):
+        assert wait <= queried - ended < wait + BACKOFF * 0.8
+
+
+async def test_a_held_session_restarts_after_an_unexpected_error(
+    start_session, channel: FakeChannel, device: FakeDevice
+) -> None:
+    """A crash fails the waiting caller, then the hold opens the session again."""
+    session = await start_session(device)
+    answer = await channel.async_request("", "", {})
+    with patch.object(
+        channel, "async_request", side_effect=[RuntimeError("unexpected"), answer]
+    ) as request:
+        session.async_hold()
+        with pytest.raises(live.LiveViewError, match="^The Live Session closed$"):
+            await session.async_ensure_ready()
+        assert request.await_count == 1
+        await until(lambda: session.streaming, 3)
+
+    assert request.await_count == 2
+
+
+async def test_stopping_drops_the_holds(
+    start_session,
+    channel: FakeChannel,
+    device: FakeDevice,
+    signalling: CameraSignalling,
+) -> None:
+    """Stopping closes a held session for good, and a late release changes nothing."""
+    session = await start_session(device)
+    release = session.async_hold()
+    await until(lambda: session.streaming)
+
+    await session.async_stop()
+    release()
+    await asyncio.sleep(2 * BACKOFF)
+
+    assert not session.streaming
+    assert session._runner is None
+    assert commands(signalling.cameras[0])[-2:] == ["stopStreaming", "stopP2p"]
+    assert channel.calls == [stream_query("IOT-d1")]
+
+
+async def test_a_stopped_session_opens_for_nobody(
+    start_session, channel: FakeChannel, device: FakeDevice
+) -> None:
+    """Demand that comes after the stop is refused and asks the cloud nothing."""
+    session = await start_session(device)
+    media = session.pre_roll.subscribe(0)
+    await session.async_stop()
+
+    session.async_hold()
+    with pytest.raises(live.LiveViewError, match="^The Live Session closed$"):
+        await session.async_ensure_ready()
+
+    assert [batch async for batch in media] == []
+    assert session._runner is None
+    assert channel.calls == []
+
+
+async def test_a_restarted_session_keeps_no_hold_from_before(
+    start_session, device: FakeDevice
+) -> None:
+    """A session started again is on demand until it is held anew."""
+    session = await start_session(device)
+    session.async_hold()
+    await session.async_stop()
+
+    await session.async_start()
+    await session.async_ensure_ready()
+
+    assert session.streaming
+    await until(lambda: not session.streaming, IDLE_TIMEOUT + 2)
+
+
+async def test_a_held_sleeping_camera_is_never_queried(
+    start_session, channel: FakeChannel, device: FakeDevice
+) -> None:
+    """A hold on a switched-off camera asks the cloud nothing until it wakes."""
+    device.camera_off = True
+    session = await start_session(device)
+    session.async_hold()
+    await asyncio.sleep(3 * BACKOFF)
+    assert channel.calls == []
+
+    device.camera_off = False
+    await until(lambda: session.streaming, 3)
