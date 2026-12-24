@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+### Added
+- `catlink.correct_visit` service to change which cat a Scooper Pro Ultra visit is labelled with, and the `catlink_visit_reassigned` event, fired for corrections made with the service or in the phone app
+
 ## 2.2.0 - 2026-10-30
 
 ### Added

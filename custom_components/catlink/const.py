@@ -39,6 +39,8 @@ CONF_CAMERA_CODEC = "camera_codec"
 CAMERA_CODEC_H265 = "h265"
 CAMERA_CODEC_H264 = "h264"
 
+EVENT_VISIT_REASSIGNED = "catlink_visit_reassigned"
+
 DEFAULT_API_BASE = "https://app.catlinks.cn/api/"
 
 # Device types pre-selected by default in the config flow (they have real controls).

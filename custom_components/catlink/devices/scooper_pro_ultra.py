@@ -2,14 +2,17 @@
 
 from __future__ import annotations
 
+import asyncio
 import datetime
 from datetime import time
 from functools import partial
 from typing import TYPE_CHECKING
 
+from aiohttp import ClientError
+
 from homeassistant.exceptions import ConfigEntryAuthFailed, HomeAssistantError
 
-from ..const import _LOGGER
+from ..const import _LOGGER, EVENT_VISIT_REASSIGNED
 from ..helpers import SignInPausedError, format_api_error, optional_int
 from ..models.additional_cfg import AdditionalDeviceConfig
 from ..models.api.device import LitterDeviceInfo
@@ -34,6 +37,7 @@ API_ALL_TIMING_TOGGLE = "token/visualScooper/allTimingToggle"
 API_LITTER_RESET = "token/visualScooper/litter/reset"
 API_DEODORANT_RESET = "token/visualScooper/deodorant/reset"
 API_PET_WEIGHT_AUTO_UPDATE = "token/visualScooper/pet/weight/autoUpdate"
+API_MODIFY_VISIT = "token/litterbox/stats/log/modifyData"
 
 DEFAULT_QUIET_START = time(23, 0)
 DEFAULT_QUIET_END = time(7, 0)
@@ -51,6 +55,14 @@ ABNORMAL_STATES = {
 }
 CLEANING_BIZ = {"clean": 1, "empty": 2, "level": 3}
 STATUS_BY_BIZ = {1: "cleaning", 2: "emptying", 3: "levelling"}
+VISIT_RECORD_TYPE = "99"
+VISIT_KIND_CODES = {"pee": "0", "poop": "2", "unknown": "1"}
+
+
+def _record_pet_id(record: dict) -> str | None:
+    """Return the cat a visit record is labelled with, if any."""
+    pet_id = record.get("petId")
+    return str(pet_id) if pet_id else None
 
 
 class ScooperProUltraDevice(LitterDevice):
@@ -67,6 +79,8 @@ class ScooperProUltraDevice(LitterDevice):
         self._timings: list = []
         self._about: dict = {}
         self.thing_properties: dict = {}
+        self._visit_pets: dict[str, str | None] = {}
+        self._logs_lock = asyncio.Lock()
 
     async def async_init(self) -> None:
         """Initialize the device, its schedule list and about info."""
@@ -913,25 +927,161 @@ class ScooperProUltraDevice(LitterDevice):
             "type": 0,
             "subType": 0,
         }
-        rdt = []
-        try:
-            rsp = await self.account.request(api, pms)
-            data = rsp.get("data", {})
-            parsed = parse_response(data, "records", LogEntry, [])
-            if isinstance(parsed, list) and parsed and hasattr(parsed[0], "model_dump"):
-                rdt = [p.model_dump() for p in parsed]
-            elif isinstance(parsed, list):
-                rdt = parsed
-            else:
-                rdt = data.get("records") or []
-            self.clear_warning("logs_fetch_failed")
-        except (TypeError, ValueError) as exc:
-            self.warn_once(
-                "logs_fetch_failed", "Got device logs for %s failed: %s", self.name, exc
-            )
-        self.logs = rdt
+        async with self._logs_lock:
+            rdt = []
+            try:
+                rsp = await self.account.request(api, pms)
+                data = rsp.get("data", {})
+                parsed = parse_response(data, "records", LogEntry, [])
+                if (
+                    isinstance(parsed, list)
+                    and parsed
+                    and hasattr(parsed[0], "model_dump")
+                ):
+                    rdt = [p.model_dump() for p in parsed]
+                elif isinstance(parsed, list):
+                    rdt = parsed
+                else:
+                    rdt = data.get("records") or []
+                self.clear_warning("logs_fetch_failed")
+            except (TypeError, ValueError) as exc:
+                self.warn_once(
+                    "logs_fetch_failed",
+                    "Got device logs for %s failed: %s",
+                    self.name,
+                    exc,
+                )
+            self.logs = rdt
+            self._track_visits(rdt)
         self._handle_listeners()
         return rdt
+
+    async def async_correct_visit(
+        self, visit_id: str, cat: str, kind: str | None = None
+    ) -> dict:
+        """Relabel a visit with another cat, as the app's record correction does."""
+        to_pet_id = self._resolve_cat(cat)
+        if self.is_owner is False:
+            raise HomeAssistantError("Only the Device owner can correct a visit")
+        record = self._find_visit(visit_id)
+        if record is None:
+            # The visit may be newer than the last poll, or a poll may be in flight
+            await self.update_logs()
+            record = self._find_visit(visit_id)
+        if record and str(record.get("type")) != VISIT_RECORD_TYPE:
+            raise HomeAssistantError(f"Record {visit_id} is not a cat visit")
+        from_pet_id = (
+            _record_pet_id(record) if record else self._visit_pets.get(visit_id)
+        )
+        if kind is not None:
+            sn_type = VISIT_KIND_CODES[kind]
+        elif record is None:
+            raise HomeAssistantError(
+                f"Visit {visit_id} is not in today's records, so kind must be given"
+            )
+        else:
+            sn_type = str(record.get("snFlag"))
+            if sn_type not in VISIT_KIND_CODES.values():
+                raise HomeAssistantError(
+                    f"Visit {visit_id} does not say what the cat did; give kind"
+                )
+
+        pms = {
+            "deviceId": str(self.id),
+            "eventId": visit_id,
+            "petId": to_pet_id,
+            "snType": sn_type,
+        }
+        rdt = await self.account.request(API_MODIFY_VISIT, pms, "POST")
+        if rdt.get("returnCode") != 0:
+            raise HomeAssistantError(f"Visit correction failed: {format_api_error(rdt)}")
+
+        known = visit_id in self._visit_pets
+        try:
+            await self.update_logs()
+            updated = self._find_visit(visit_id)
+        except (HomeAssistantError, ClientError):
+            # The cloud has accepted the change, so a failed re-read is not an error
+            updated = None
+        # A known visit that was read again has been announced by the tracking
+        if updated is None:
+            previous = self._visit_pets.get(visit_id)
+            announce = previous != to_pet_id
+        else:
+            previous = None
+            announce = not known and _record_pet_id(updated) == to_pet_id
+        if announce:
+            self._visit_pets[visit_id] = to_pet_id
+            self._fire_visit_reassigned(
+                visit_id, (record or {}).get("time"), previous, to_pet_id
+            )
+        await self.coordinator.async_request_refresh()
+        return {
+            "visit_id": visit_id,
+            "from_pet_id": from_pet_id,
+            "to_pet_id": to_pet_id,
+            "confirmed": _record_pet_id(updated) == to_pet_id if updated else None,
+        }
+
+    def _resolve_cat(self, cat: str) -> str:
+        """Return the pet id for a pet id or a Cat name."""
+        cats = self.coordinator.cats
+        if cat in cats:
+            return cat
+        matches = [
+            pet_id
+            for pet_id, known in cats.items()
+            if known.name.casefold() == cat.casefold()
+        ]
+        if not matches:
+            raise HomeAssistantError(f"Unknown cat: {cat}")
+        if len(matches) > 1:
+            raise HomeAssistantError(
+                f"More than one cat is named {cat}; use the pet id instead"
+            )
+        return matches[0]
+
+    def _find_visit(self, visit_id: str) -> dict | None:
+        """Return today's log record with this id."""
+        return next(
+            (record for record in self.logs if str(record.get("id")) == visit_id),
+            None,
+        )
+
+    def _track_visits(self, records: list) -> None:
+        """Fire an event for each known visit whose cat has changed."""
+        for record in records:
+            if str(record.get("type")) != VISIT_RECORD_TYPE or not record.get("id"):
+                continue
+            visit_id = str(record["id"])
+            pet_id = _record_pet_id(record)
+            if visit_id in self._visit_pets and self._visit_pets[visit_id] != pet_id:
+                self._fire_visit_reassigned(
+                    visit_id, record.get("time"), self._visit_pets[visit_id], pet_id
+                )
+            self._visit_pets[visit_id] = pet_id
+
+    def _fire_visit_reassigned(
+        self,
+        visit_id: str,
+        visit_time: str | None,
+        from_pet_id: str | None,
+        to_pet_id: str | None,
+    ) -> None:
+        """Announce on the event bus that a visit now belongs to another cat."""
+        cats = self.coordinator.cats
+        self.account.hass.bus.async_fire(
+            EVENT_VISIT_REASSIGNED,
+            {
+                "device_id": self.id,
+                "visit_id": visit_id,
+                "time": visit_time or None,
+                "from_pet_id": from_pet_id,
+                "from_cat": cats[from_pet_id].name if from_pet_id in cats else None,
+                "to_pet_id": to_pet_id,
+                "to_cat": cats[to_pet_id].name if to_pet_id in cats else None,
+            },
+        )
 
     def _quiet_half(self, index: int) -> time | None:
         """Return one half of the quiet window, split on the first hyphen."""

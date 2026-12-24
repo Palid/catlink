@@ -1,8 +1,10 @@
 """Tests for CatLink device classes."""
 
+import asyncio
 from datetime import time
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
+from custom_components.catlink.cats.cat import Cat
 from custom_components.catlink.devices.base import Device
 from custom_components.catlink.devices.c08 import C08Device
 from custom_components.catlink.devices.feeder import FeederDevice
@@ -11,6 +13,7 @@ from custom_components.catlink.devices.registry import create_device
 from custom_components.catlink.devices.scooper import ScooperDevice
 from custom_components.catlink.devices.scooper_pro_ultra import ScooperProUltraDevice
 from custom_components.catlink.devices.purepro import PureProDevice
+from custom_components.catlink.helpers import SignInPausedError
 from custom_components.catlink.models.additional_cfg import AdditionalDeviceConfig
 from custom_components.catlink.modules.aliyun_channel import (
     AliyunAuthFailed,
@@ -18,6 +21,7 @@ from custom_components.catlink.modules.aliyun_channel import (
     AliyunSessionExpired,
 )
 import pytest
+from aiohttp import ServerDisconnectedError
 
 from homeassistant.exceptions import ConfigEntryAuthFailed, HomeAssistantError
 
@@ -1379,6 +1383,410 @@ def _fake_channel(properties: dict | None = None):
     channel.async_set_properties = AsyncMock()
     channel.async_get_properties = AsyncMock(return_value=dict(properties or {}))
     return channel
+
+
+def _visit(pet_id: int = 1, **fields) -> dict:
+    """Return a timeline record for one cat visit."""
+    record = {"id": 555, "type": 99, "petId": pet_id, "time": "11:05", "snFlag": 0}
+    return {**record, **fields}
+
+
+class TestScooperProUltraVisitCorrection:
+    """Tests for correcting which cat made a visit."""
+
+    @pytest.fixture
+    def cloud(self):
+        """Return the faked cloud state.
+
+        Each entry of "reads" replaces one log read: a reply, an error to raise,
+        or None for the usual reply.
+        """
+        return {
+            "records": [_visit()],
+            "answer": {"returnCode": 0},
+            "applies": True,
+            "reads": [],
+        }
+
+    @pytest.fixture
+    def device(self, mock_coordinator, sample_pro_ultra_data, cloud):
+        """Return a Pro Ultra backed by the faked cloud, with two cats."""
+
+        async def request(api, pms=None, method="GET"):
+            if api == "token/litterbox/stats/log/modifyData":
+                if cloud["answer"].get("returnCode") == 0 and cloud["applies"]:
+                    for record in cloud["records"]:
+                        if str(record["id"]) == pms["eventId"]:
+                            record["petId"] = int(pms["petId"])
+                return cloud["answer"]
+            reply = cloud["reads"].pop(0) if cloud["reads"] else None
+            if isinstance(reply, Exception):
+                raise reply
+            if reply is not None:
+                return reply
+            return {"data": {"records": [dict(r) for r in cloud["records"]]}}
+
+        mock_coordinator.account.request = AsyncMock(side_effect=request)
+        mock_coordinator.async_request_refresh = AsyncMock()
+        mock_coordinator.cats = {}
+        for pet_id, name in (("1", "Mochi"), ("2", "Pixel")):
+            mock_coordinator.cats[pet_id] = Cat(
+                {"id": pet_id, "petName": name}, {}, mock_coordinator
+            )
+        device = ScooperProUltraDevice(sample_pro_ultra_data, mock_coordinator)
+        device.logs = []
+        return device
+
+    @staticmethod
+    def _events(device) -> list:
+        """Return the payloads fired on the bus."""
+        fire = device.account.hass.bus.async_fire
+        assert all(c[0][0] == "catlink_visit_reassigned" for c in fire.call_args_list)
+        return [c[0][1] for c in fire.call_args_list]
+
+    @staticmethod
+    def _posts(device) -> list:
+        """Return the modifyData calls."""
+        return [
+            c[0]
+            for c in device.account.request.call_args_list
+            if c[0][0].endswith("modifyData")
+        ]
+
+    @pytest.mark.parametrize(
+        ("kind", "code"), [("pee", "0"), ("poop", "2"), ("unknown", "1")]
+    )
+    async def test_correct_visit_posts_and_confirms(self, device, kind, code) -> None:
+        """Test the correction posts four strings, re-reads and fires one event."""
+        await device.update_logs()
+
+        result = await device.async_correct_visit("555", "pixel", kind)
+
+        assert self._posts(device) == [
+            (
+                "token/litterbox/stats/log/modifyData",
+                {"deviceId": "ultra1", "eventId": "555", "petId": "2", "snType": code},
+                "POST",
+            )
+        ]
+        assert result == {
+            "visit_id": "555",
+            "from_pet_id": "1",
+            "to_pet_id": "2",
+            "confirmed": True,
+        }
+        assert self._events(device) == [
+            {
+                "device_id": "ultra1",
+                "visit_id": "555",
+                "time": "11:05",
+                "from_pet_id": "1",
+                "from_cat": "Mochi",
+                "to_pet_id": "2",
+                "to_cat": "Pixel",
+            }
+        ]
+        device.coordinator.async_request_refresh.assert_awaited_once()
+
+    @pytest.mark.parametrize(
+        ("sn_flag", "code"), [(0, "0"), ("0", "0"), (1, "1"), (2, "2")]
+    )
+    async def test_correct_visit_keeps_the_recorded_kind(
+        self, device, cloud, sn_flag, code
+    ) -> None:
+        """Test the record's snFlag is sent back as snType when kind is left out."""
+        cloud["records"] = [_visit(snFlag=sn_flag)]
+
+        await device.async_correct_visit("555", "Pixel")
+
+        assert self._posts(device)[0][1]["snType"] == code
+
+    @pytest.mark.parametrize("sn_flag", [None, 3])
+    async def test_correct_visit_needs_kind_without_a_recorded_one(
+        self, device, cloud, sn_flag
+    ) -> None:
+        """Test a record with no usable snFlag asks for kind."""
+        cloud["records"] = [_visit(snFlag=sn_flag)]
+
+        with pytest.raises(HomeAssistantError, match="give kind"):
+            await device.async_correct_visit("555", "Pixel")
+
+        assert self._posts(device) == []
+
+    async def test_correct_visit_posts_only_strings(self, device) -> None:
+        """Test integer ids from the cloud are sent as strings."""
+        device.data = {**device.data, "id": 1001}
+
+        await device.async_correct_visit("555", "Pixel")
+
+        assert self._posts(device)[0][1] == {
+            "deviceId": "1001",
+            "eventId": "555",
+            "petId": "2",
+            "snType": "0",
+        }
+
+    async def test_correct_visit_unconfirmed(self, device, cloud) -> None:
+        """Test confirmed is False when the log still shows the old cat."""
+        cloud["applies"] = False
+
+        result = await device.async_correct_visit("555", "2", "pee")
+
+        assert result["confirmed"] is False
+        assert self._events(device) == []
+
+    async def test_correct_visit_outside_todays_records(self, device) -> None:
+        """Test an unlisted visit is submitted and announced by the service."""
+        result = await device.async_correct_visit("999", "2", "pee")
+
+        assert self._posts(device)[0][1]["eventId"] == "999"
+        assert result["from_pet_id"] is None
+        assert result["confirmed"] is None
+        assert self._events(device) == [
+            {
+                "device_id": "ultra1",
+                "visit_id": "999",
+                "time": None,
+                "from_pet_id": None,
+                "from_cat": None,
+                "to_pet_id": "2",
+                "to_cat": "Pixel",
+            }
+        ]
+
+    @pytest.mark.parametrize(
+        ("visit_id", "cat", "kind", "match"),
+        [
+            ("555", "Tom", "pee", "Unknown cat"),
+            ("999", "Pixel", None, "not in today's records, so kind must be given"),
+        ],
+    )
+    async def test_correct_visit_refuses(
+        self, device, visit_id, cat, kind, match
+    ) -> None:
+        """Test bad input is refused without a write."""
+        with pytest.raises(HomeAssistantError, match=match):
+            await device.async_correct_visit(visit_id, cat, kind)
+
+        assert self._posts(device) == []
+
+    async def test_correct_visit_refuses_ambiguous_name(self, device) -> None:
+        """Test a name shared by two cats is refused."""
+        device.coordinator.cats["2"].data["petName"] = "MOCHI"
+
+        with pytest.raises(HomeAssistantError, match="More than one cat"):
+            await device.async_correct_visit("555", "Mochi", "pee")
+
+        assert self._posts(device) == []
+
+    async def test_correct_visit_refuses_other_record_type(
+        self, device, cloud
+    ) -> None:
+        """Test only a type 99 record can be corrected."""
+        cloud["records"] = [_visit(type=7)]
+
+        with pytest.raises(HomeAssistantError, match="not a cat visit"):
+            await device.async_correct_visit("555", "Pixel", "pee")
+
+        assert self._posts(device) == []
+
+    async def test_correct_visit_refuses_non_owner(self, device) -> None:
+        """Test a shared Account cannot correct a visit."""
+        device.detail = {"master": 0}
+
+        with pytest.raises(HomeAssistantError, match="owner"):
+            await device.async_correct_visit("555", "Pixel", "pee")
+
+        assert self._posts(device) == []
+
+    @pytest.mark.parametrize(
+        ("answer", "match"),
+        [
+            ({"returnCode": 1, "msg": "too old"}, "too old"),
+            ({"msg": "no code"}, "no code"),
+            ({}, "failed"),
+        ],
+    )
+    async def test_correct_visit_cloud_failure_raises(
+        self, device, cloud, answer, match
+    ) -> None:
+        """Test anything but returnCode 0 raises and announces nothing."""
+        cloud["answer"] = answer
+
+        with pytest.raises(HomeAssistantError, match=match):
+            await device.async_correct_visit("999", "Pixel", "pee")
+
+        assert self._events(device) == []
+
+    @staticmethod
+    def _moves(device) -> list:
+        """Return the cats each event moved a visit between."""
+        return [
+            (event["from_pet_id"], event["to_pet_id"])
+            for event in TestScooperProUltraVisitCorrection._events(device)
+        ]
+
+    async def test_reassignment_in_the_app_fires_once(self, device, cloud) -> None:
+        """Test the event fires on a change only, surviving polls and failed reads."""
+        await device.update_logs()
+        assert self._events(device) == []
+
+        cloud["reads"] = [{"data": {"records": []}}, {}, SignInPausedError("paused")]
+        await device.update_logs()
+        await device.update_logs()
+        with pytest.raises(SignInPausedError):
+            await device.update_logs()
+        with (
+            patch(
+                "custom_components.catlink.devices.mixins.logs.DataUpdateCoordinator"
+            ) as logs_coordinator,
+            patch.object(device, "update_device_detail", AsyncMock()),
+            patch.object(device, "update_timings", AsyncMock()),
+            patch.object(device, "update_about", AsyncMock()),
+        ):
+            logs_coordinator.return_value.async_refresh = AsyncMock()
+            await device.async_init()
+        assert device.logs == []
+        cloud["records"][0]["petId"] = 2
+        await device.update_logs()
+        await device.update_logs()
+
+        assert self._events(device) == [
+            {
+                "device_id": "ultra1",
+                "visit_id": "555",
+                "time": "11:05",
+                "from_pet_id": "1",
+                "from_cat": "Mochi",
+                "to_pet_id": "2",
+                "to_cat": "Pixel",
+            }
+        ]
+
+    async def test_other_record_types_never_fire(self, device, cloud) -> None:
+        """Test only visits are tracked."""
+        cloud["records"] = [_visit(type=7)]
+        await device.update_logs()
+        cloud["records"][0]["petId"] = 2
+        await device.update_logs()
+
+        assert self._events(device) == []
+
+    async def test_outside_visit_is_not_announced_again(self, device, cloud) -> None:
+        """Test a visit corrected while unlisted stays quiet once it is listed."""
+        await device.async_correct_visit("999", "Pixel", "pee")
+
+        cloud["records"] = [_visit(2, id=999)]
+        await device.update_logs()
+
+        assert self._moves(device) == [(None, "2")]
+
+    async def test_remembered_visit_with_failed_reads(self, device, cloud) -> None:
+        """Test a known visit missing from the cache is announced once."""
+        await device.update_logs()
+        cloud["reads"] = [{}, {}]
+        await device.update_logs()
+
+        result = await device.async_correct_visit("555", "Pixel", "pee")
+
+        assert result["from_pet_id"] == "1"
+        assert self._moves(device) == [("1", "2")]
+
+    async def test_visit_gone_from_the_reread_is_announced(
+        self, device, cloud
+    ) -> None:
+        """Test an accepted change is announced when the re-read misses the visit."""
+        await device.update_logs()
+        cloud["reads"] = [{"data": {"records": []}}]
+
+        result = await device.async_correct_visit("555", "Pixel", "pee")
+
+        assert result["confirmed"] is None
+        assert self._moves(device) == [("1", "2")]
+        assert self._events(device)[0]["time"] == "11:05"
+
+    @pytest.mark.parametrize(
+        ("cat", "moves"), [("Pixel", [("1", "2")]), ("Mochi", [])]
+    )
+    async def test_remembered_visit_off_the_page(
+        self, device, cloud, cat, moves
+    ) -> None:
+        """Test the remembered cat decides what an unlisted visit changed from."""
+        await device.update_logs()
+        cloud["records"] = []
+        await device.update_logs()
+
+        result = await device.async_correct_visit("555", cat, "pee")
+
+        assert result["from_pet_id"] == "1"
+        assert self._moves(device) == moves
+
+    async def test_concurrent_corrections_announce_once(self, device, cloud) -> None:
+        """Test one call resolving to several entities fires one event."""
+        cloud["records"] = []
+
+        await asyncio.gather(
+            *(device.async_correct_visit("999", "Pixel", "pee") for _ in range(3))
+        )
+
+        assert self._moves(device) == [(None, "2")]
+
+    @pytest.mark.parametrize(
+        ("applies", "moves"), [(True, [(None, "2")]), (False, [])]
+    )
+    async def test_visit_first_seen_in_the_reread(
+        self, device, cloud, applies, moves
+    ) -> None:
+        """Test a never-seen visit is announced only if it shows the new cat."""
+        cloud["applies"] = applies
+        cloud["reads"] = [{}]
+
+        await device.async_correct_visit("555", "Pixel", "pee")
+
+        assert self._moves(device) == moves
+
+    async def test_slow_poll_does_not_revert_the_visit(self, device) -> None:
+        """Test a poll answered after the write cannot undo the newer read."""
+        await device.update_logs()
+        request = device.account.request.side_effect
+        release = asyncio.Event()
+        held = False
+
+        async def slow_first_read(api, pms=None, method="GET"):
+            nonlocal held
+            reply = await request(api, pms, method)
+            if not held and api.endswith("timeline/v2"):
+                held = True
+                await release.wait()
+            return reply
+
+        device.account.request.side_effect = slow_first_read
+        poll = asyncio.create_task(device.update_logs())
+        await asyncio.sleep(0)
+        correction = asyncio.create_task(
+            device.async_correct_visit("555", "Pixel", "pee")
+        )
+        for _ in range(10):
+            await asyncio.sleep(0)
+        release.set()
+        await asyncio.gather(poll, correction)
+        await device.update_logs()
+
+        assert self._moves(device) == [("1", "2")]
+
+    @pytest.mark.parametrize(
+        "error", [SignInPausedError("paused"), ServerDisconnectedError()]
+    )
+    async def test_failed_reread_still_reports_the_change(
+        self, device, cloud, error
+    ) -> None:
+        """Test an error after an accepted write does not fail the service."""
+        cloud["reads"] = [None, error]
+
+        result = await device.async_correct_visit("999", "Pixel", "pee")
+
+        assert result["confirmed"] is None
+        assert self._moves(device) == [(None, "2")]
 
 
 def _pro_ultra_ready(
