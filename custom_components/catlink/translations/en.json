@@ -84,7 +84,11 @@
       "camera": {
         "description": "Choose how the Scooper Pro Ultra's camera is offered to your browsers and apps. H.265 passes the camera's own video through untouched. H.264 makes go2rtc transcode it with ffmpeg for clients that cannot play H.265, such as Firefox. Transcoding costs a lot of CPU while someone watches. The choice applies to go2rtc's live view only: Home Assistant's HLS fallback, camera.record and camera.play_stream keep working, always with the camera's H.265 and without sound.",
         "data": {
-          "camera_codec": "Live view codec"
+          "camera_codec": "Live view codec",
+          "pre_roll_seconds": "Pre-roll seconds"
+        },
+        "data_description": {
+          "pre_roll_seconds": "How many seconds of the camera's video are kept in memory, so that a clip can start before its trigger. 0 turns this off, and the camera then streams only on demand. Above 0 the camera streams around the clock (about 16 GB a day of LAN traffic) and the video is held in memory only, at about 0.2 MB of memory per second (90 s is about 18 MB). A change takes effect after Home Assistant is restarted."
         },
         "title": "Camera"
       }

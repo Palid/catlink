@@ -1,4 +1,4 @@
-"""Tests for the catlink.request_api service."""
+"""Tests for the catlink.request_api and catlink.record_clip services."""
 
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -298,4 +298,35 @@ async def test_correct_visit_rejects_unknown_kind(
             {"visit_id": "555", "cat": "Pixel", "kind": "both"},
             target={"entity_id": entity.entity_id},
             blocking=True,
+        )
+
+
+@pytest.mark.usefixtures("enable_custom_integrations")
+async def test_record_clip_registered_after_config_entry_setup(
+    hass: HomeAssistant, hass_domain_data
+) -> None:
+    """Setting up a config entry registers the service; a second entry shares it."""
+    assert not hass.services.has_service(DOMAIN, "record_clip")
+
+    entry = await _setup_entry(hass, "13800000001", "entry-1")
+    await _setup_entry(hass, "13800000002", "entry-2")
+    await hass.config_entries.async_unload(entry.entry_id)
+
+    assert hass.services.has_service(DOMAIN, "record_clip")
+
+
+@pytest.mark.usefixtures("enable_custom_integrations")
+@pytest.mark.parametrize(
+    "data",
+    [{}, {"filename": "/x.mp4", "duration": 0}, {"filename": "/x.mp4", "lookback": -1}],
+)
+async def test_record_clip_rejects_bad_fields(
+    hass: HomeAssistant, hass_domain_data, data: dict
+) -> None:
+    """A missing filename, no duration or a negative lookback is rejected."""
+    await _setup_entry(hass, "13800000001", "entry-1")
+
+    with pytest.raises(vol.Invalid):
+        await hass.services.async_call(
+            DOMAIN, "record_clip", data, target={"entity_id": "all"}, blocking=True
         )

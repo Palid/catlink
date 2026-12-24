@@ -127,6 +127,7 @@ The Scooper Pro Ultra reports its live status and takes its cleaning commands on
 | Number | `clean_delay` (1–60 min), `full_bin_threshold` (level 1–4), `levelling_duration` (level 1–4) | Aliyun Channel |
 | Time | `quiet_start`, `quiet_end` (the quiet-mode hours) | CatLink Cloud |
 | Camera | `camera`, live video and sound (see [Camera live view](#camera-live-view)) | set up over the Aliyun Channel, media over your LAN |
+| Service | `catlink.record_clip` (see [Camera live view](#camera-live-view)) | media over your LAN |
 | Service | `catlink.add_timing`, `catlink.update_timing`, `catlink.remove_timing`, `catlink.toggle_timing` (see [Services](#scooper-pro-ultra-schedules)) | CatLink Cloud |
 | Service | `catlink.correct_visit` (see [Services](#correcting-which-cat-made-a-visit)) | CatLink Cloud |
 
@@ -395,13 +396,29 @@ Each Scooper Pro Ultra gets a camera entity, `camera.visual_pro_ultra_<last 4 of
 
 **Media stays on your LAN; only the setup uses the cloud.** To start watching, Home Assistant asks the cloud for a session through the Aliyun Channel, then exchanges connection details with the camera over a vendor WebSocket. That exchange carries no video. The video and sound then flow straight from the camera to Home Assistant over your home network. Home Assistant connects only to the camera's private addresses and never uses the vendor's cloud relay, so live view keeps working with both firewall levels in [Where the camera's video goes](#where-the-cameras-video-goes-and-keeping-it-off-the-cloud). Inside Home Assistant the stream is served as RTSP on the loopback address (`127.0.0.1`) only, and Home Assistant's built-in go2rtc plays it in your browser. Because the setup still needs the cloud, this is not Local Control (see [Does this work without the cloud?](#does-this-work-without-the-cloud)).
 
-**On demand.** The camera streams only while something is watching. Opening the camera starts a session, which takes a couple of seconds. When the last viewer leaves, the session closes about 10 seconds later, so reloading a page reuses it. Every viewer of the same camera shares one session. Home Assistant's **Preload stream** camera setting keeps a stream open all the time, which turns on demand into always-on; leave it off unless you want the camera streaming around the clock.
+**On demand, unless you set a pre-roll.** By default the camera streams only while something is watching. Opening the camera starts a session, which takes a couple of seconds. When the last viewer leaves, the session closes about 10 seconds later, so reloading a page reuses it. Every viewer of the same camera shares one session. Home Assistant's **Preload stream** camera setting keeps a stream open all the time, which turns on demand into always-on; leave it off unless you want the camera streaming around the clock.
+
+**Pre-roll.** To make a clip start before the event that triggered it, open the entry's **Configure** and set **Pre-roll seconds** on the camera step (0, the default, turns it off). **Restart Home Assistant after changing it:** until then the camera keeps the old value, also when the entry is reloaded. Home Assistant then keeps the session open around the clock and holds the last seconds of video and sound in memory, at about 0.2 MB a second. The video is written nowhere until you ask for a clip with `catlink.record_clip`; it only crosses your LAN, at about 16 GB a day. The entity then reports `streaming` for as long as the camera delivers. When the camera drops out, Home Assistant reconnects at once, and more slowly if it keeps dropping out; each reconnection asks the cloud for a new session. While the camera is switched off nothing is attempted, and it can take up to a minute after switching it on before the video is back.
+
+**`catlink.record_clip`** writes the last `lookback` seconds and the next `duration` seconds, with sound, to an MP4 file:
+
+```yaml
+service: catlink.record_clip
+target:
+  entity_id: camera.visual_pro_ultra_xxxx_camera
+data:
+  filename: /media/litter_box/visit.mp4
+  lookback: 10 # Default 0, at most the pre-roll
+  duration: 30 # Default 30
+```
+
+The clip starts at the keyframe before the lookback, so up to about 1.5 seconds earlier. Without a pre-roll it records from the call on, once the session is up. The path must be in your media folder or in [`allowlist_external_dirs`](https://www.home-assistant.io/integrations/homeassistant/#allowlist_external_dirs); a missing folder there is created. The clip grows in `<filename>.tmp`, with the lookback on disk about a second after the call, and gets its final name when it is complete, which is when the action returns. Stopping the script or automation that runs the action, or reloading the entry, ends the clip early and keeps what was captured, as a complete file. Clips may overlap, but not under the same filename: the later one is refused. The action also fails with the reason when the path is not allowed or is a directory, the camera is switched off, the session cannot be set up, no video arrives or the file cannot be written; none of these leaves a new file. It also fails when the storage falls about 80 seconds behind the camera, but then keeps the file written so far. The video stays H.265 whichever codec you choose, and the sound is converted to AAC.
 
 **Still images.** The camera's picture on a dashboard is the last keyframe of the most recent session, so refreshing a card never starts the camera. Until the camera has been watched once since the integration loaded, there is no picture.
 
 **Switched off.** While the camera is switched off (its sleep mode), the entity reports it as off, no session is attempted, and asking for the stream fails at once.
 
-**Recording and stream requests wait for the session.** `camera.record`, `camera.play_stream` and a request for the HLS stream wait until the session delivers video. If it cannot be set up, they fail with a message that names the camera and the reason, such as `stream/query failed: auth error`, instead of waiting for ever; on a switched-off camera they are refused. A recording starts at the camera's next keyframe, about two seconds after the session is up.
+**Recording and stream requests wait for the session.** `camera.record`, `camera.play_stream` and a request for the HLS stream wait until the session delivers video. If it cannot be set up, they fail with a message that names the camera and the reason, such as `stream/query failed: auth error`, instead of waiting for ever; on a switched-off camera they are refused. A recording starts at the camera's next keyframe, about two seconds after the session is up. Only one `camera.record` can run at a time: another one started meanwhile fails with an error that the stream is already recording, where earlier versions of this integration, on recent Home Assistant versions, waited for their turn. `catlink.record_clip` has no such limit.
 
 **H.265 or H.264.** The camera sends H.265 video and G.711 A-law sound, and by default both are passed through untouched. Chrome 136 or newer, Edge and Safari can usually play H.265, depending on your hardware; Firefox cannot. For Firefox, open the entry's **Configure**, keep the Scooper Pro Ultra selected, and choose **H.264** on the camera step. go2rtc then transcodes the video with ffmpeg while someone watches. That costs a lot of CPU, a software H.265 decode plus an H.264 encode at 720×1280 and about 22 frames a second, which a small host such as a Raspberry Pi may struggle with. The choice applies only to what go2rtc plays: Home Assistant's HLS fallback, `camera.record` and `camera.play_stream` keep working in H.264 mode, with the camera's H.265. If you set an orientation for the camera in Home Assistant, go2rtc already transcodes it to H.264 to apply the orientation, and H.264 mode adds no second transcode.
 
@@ -417,7 +434,7 @@ Each Scooper Pro Ultra gets a camera entity, `camera.visual_pro_ultra_<last 4 of
 
 - The Aliyun app key and secret the Scooper Pro Ultra already needs (see [How to Configure?](#how-to-configure)).
 - Home Assistant on the same network as the camera. Home Assistant offers the camera the private IPv4 addresses of the network adapters enabled under Settings → System → Network, and it always sends first. If the camera sits on an isolated IoT VLAN, allow UDP from Home Assistant to the camera; a stateful firewall then lets the camera's replies back.
-- Home Assistant's `ffmpeg` and `network` integrations, which load automatically.
+- Home Assistant's `ffmpeg`, `network` and `stream` integrations, which load automatically.
 
 Not yet known: how long one session can last, whether the phone app can watch while Home Assistant does, and whether a switched-off camera would wake up for a viewer.
 

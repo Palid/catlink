@@ -17,6 +17,7 @@ from custom_components.catlink.const import (
     CONF_EMAIL,
     CONF_PHONE,
     CONF_PHONE_IAC,
+    CONF_PRE_ROLL_SECONDS,
     CONF_SWITCH_IDENTIFIER,
     CONF_UPDATE_INTERVAL,
     DOMAIN,
@@ -392,7 +393,10 @@ async def test_options_flow(
 
 
 async def _options_with_a_pro_ultra(
-    hass: HomeAssistant, mock_account, device_ids: list[str]
+    hass: HomeAssistant,
+    mock_account,
+    device_ids: list[str],
+    options: dict | None = None,
 ) -> dict:
     """Open Configure on an Account owning a Pro Ultra and keep these Devices."""
     mock_account.return_value.get_devices = AsyncMock(
@@ -414,7 +418,11 @@ async def _options_with_a_pro_ultra(
             "api_base": "https://app.catlinks.cn/api/",
             "password": "testpass",
         },
-        options={CONF_DEVICE_IDS: ["dev1"], CONF_UPDATE_INTERVAL: 60},
+        options={
+            CONF_DEVICE_IDS: ["dev1"],
+            CONF_UPDATE_INTERVAL: 60,
+            **(options or {}),
+        },
         unique_id="86-13812345678",
     )
     entry.add_to_hass(hass)
@@ -446,7 +454,10 @@ async def test_options_flow_with_a_pro_ultra_offers_the_camera_codec(
 
     assert result["type"] == data_entry_flow.FlowResultType.FORM
     assert result["step_id"] == "camera"
-    assert _schema_defaults(result) == {CONF_CAMERA_CODEC: CAMERA_CODEC_H265}
+    assert _schema_defaults(result) == {
+        CONF_CAMERA_CODEC: CAMERA_CODEC_H265,
+        CONF_PRE_ROLL_SECONDS: 0,
+    }
 
     result = await hass.config_entries.options.async_configure(
         result["flow_id"], {CONF_CAMERA_CODEC: CAMERA_CODEC_H264}
@@ -457,7 +468,51 @@ async def test_options_flow_with_a_pro_ultra_offers_the_camera_codec(
         CONF_DEVICE_IDS: ["dev1", "dev-ultra"],
         CONF_UPDATE_INTERVAL: 60,
         CONF_CAMERA_CODEC: CAMERA_CODEC_H264,
+        CONF_PRE_ROLL_SECONDS: 0,
     }
+
+
+async def test_options_flow_saves_the_pre_roll_seconds(
+    hass: HomeAssistant, enable_custom_integrations, mock_account
+) -> None:
+    """Test the pre-roll is saved in the options as a whole number."""
+    result = await _options_with_a_pro_ultra(
+        hass, mock_account, ["dev1", "dev-ultra"]
+    )
+
+    result = await hass.config_entries.options.async_configure(
+        result["flow_id"], {CONF_PRE_ROLL_SECONDS: 90}
+    )
+
+    assert result["type"] == data_entry_flow.FlowResultType.CREATE_ENTRY
+    assert result["data"][CONF_PRE_ROLL_SECONDS] == 90
+    assert isinstance(result["data"][CONF_PRE_ROLL_SECONDS], int)
+
+
+async def test_options_flow_prefills_the_saved_pre_roll_seconds(
+    hass: HomeAssistant, enable_custom_integrations, mock_account
+) -> None:
+    """Test the camera step starts from the pre-roll already saved."""
+    result = await _options_with_a_pro_ultra(
+        hass, mock_account, ["dev1", "dev-ultra"], {CONF_PRE_ROLL_SECONDS: 45}
+    )
+
+    assert _schema_defaults(result)[CONF_PRE_ROLL_SECONDS] == 45
+
+
+@pytest.mark.parametrize("seconds", [-1, 301])
+async def test_options_flow_rejects_pre_roll_seconds_out_of_range(
+    hass: HomeAssistant, enable_custom_integrations, mock_account, seconds: int
+) -> None:
+    """Test the pre-roll is limited to 0 to 300 seconds."""
+    result = await _options_with_a_pro_ultra(
+        hass, mock_account, ["dev1", "dev-ultra"]
+    )
+
+    with pytest.raises(data_entry_flow.InvalidData):
+        await hass.config_entries.options.async_configure(
+            result["flow_id"], {CONF_PRE_ROLL_SECONDS: seconds}
+        )
 
 
 async def _pick_sign_in_method(hass: HomeAssistant, method: str) -> dict:

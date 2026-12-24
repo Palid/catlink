@@ -35,11 +35,14 @@ CONF_CATS = "cats"
 CONF_DEVICE_IDS = "device_ids"
 CONF_UPDATE_INTERVAL = "update_interval"
 CONF_CAMERA_CODEC = "camera_codec"
+CONF_PRE_ROLL_SECONDS = "pre_roll_seconds"
 
 CAMERA_CODEC_H265 = "h265"
 CAMERA_CODEC_H264 = "h264"
 
 EVENT_VISIT_REASSIGNED = "catlink_visit_reassigned"
+
+DEFAULT_PRE_ROLL_SECONDS = 0
 
 DEFAULT_API_BASE = "https://app.catlinks.cn/api/"
 

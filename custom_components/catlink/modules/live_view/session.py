@@ -16,6 +16,7 @@ from ..aliyun_channel import AliyunError
 from . import ice, sdp
 from .depacketiser import AudioChunk, Depacketiser, VideoFrame
 from .ice import IceAgent, IceError
+from .pre_roll import PreRoll
 from .rtsp import RtspServer
 from .signalling import Signalling, SignallingError
 
@@ -33,6 +34,7 @@ ICE_TIMEOUT = 5
 MEDIA_TIMEOUT = 5
 RECONNECT_BACKOFF = 1
 RECONNECT_BACKOFF_MAX = 60
+STABLE_SESSION = 60
 
 _FAILURES = (AliyunError, HomeAssistantError, IceError, OSError, SignallingError)
 
@@ -42,17 +44,27 @@ class LiveViewError(HomeAssistantError):
 
 
 class LiveSession:
-    """One Device's on-demand Live Session, shared by the readers of its RTSP server."""
+    """One Device's Live Session, open while it has an RTSP reader or a hold."""
 
-    def __init__(self, hass: HomeAssistant, device: ScooperProUltraDevice) -> None:
-        """Create the Device's RTSP server; nothing opens until the first reader."""
+    def __init__(
+        self,
+        hass: HomeAssistant,
+        device: ScooperProUltraDevice,
+        pre_roll_seconds: int = 0,
+    ) -> None:
+        """Create the RTSP server; nothing opens until the first reader or hold."""
         self._hass = hass
         self._device = device
         self._rtsp = RtspServer(self._on_demand)
+        self._pre_roll = PreRoll(pre_roll_seconds)
         self._readers = False
+        self._holds: set[object] = set()
+        self._stopped = False
         self._runner: asyncio.Task | None = None
         self._stopping: asyncio.Task | None = None
         self._backoff: asyncio.Event | None = None
+        self._delay = RECONNECT_BACKOFF
+        self._died_young = False
         self._idle: asyncio.TimerHandle | None = None
         self._streaming = False
         self._ready = False
@@ -71,6 +83,11 @@ class LiveSession:
         return self._keyframe
 
     @property
+    def pre_roll(self) -> PreRoll:
+        """Return the buffer of the latest media, which clips are cut from."""
+        return self._pre_roll
+
+    @property
     def rtsp_url(self) -> str:
         """Return the loopback RTSP URL, whose path is a secret token."""
         return self._rtsp.url
@@ -78,9 +95,12 @@ class LiveSession:
     async def async_start(self) -> None:
         """Start the RTSP server, so that rtsp_url can be handed out."""
         await self._rtsp.start()
+        self._stopped = False
 
     async def async_ensure_ready(self) -> None:
         """Wait for media from one shared attempt; raise LiveViewError if it fails."""
+        if self._stopped:
+            raise LiveViewError("The Live Session closed")
         if self._ready:
             if self._idle is not None:
                 self._idle.cancel()
@@ -94,13 +114,31 @@ class LiveSession:
         await asyncio.shield(self._attempt)
 
     async def async_stop(self) -> None:
-        """Stop the RTSP server first, so no reader can reopen it, then close."""
+        """End all demand and the RTSP server, so nothing reopens, then close."""
+        self._stopped = True
+        self._holds.clear()
+        self._pre_roll.end_subscriptions()
         await self._rtsp.stop()
         runner = self._end()
         if runner is not None:
             runner.cancel()
         if tasks := {task for task in (runner, self._stopping) if task is not None}:
             await asyncio.wait(tasks)
+
+    @callback
+    def async_hold(self) -> Callable[[], None]:
+        """Keep the Live Session open as a reader does; return the release."""
+        hold = object()
+        self._holds.add(hold)
+        self._follow_demand()
+
+        @callback
+        def release() -> None:
+            """Give the hold back."""
+            self._holds.discard(hold)
+            self._follow_demand()
+
+        return release
 
     @callback
     def async_add_listener(self, update: Callable[[], None]) -> Callable[[], None]:
@@ -116,8 +154,10 @@ class LiveSession:
 
     @property
     def _wanted(self) -> bool:
-        """Return whether a reader, or a caller waiting on an attempt, wants media."""
-        return self._readers or self._attempt is not None
+        """Return whether a reader, a hold or a caller awaiting an attempt wants media."""
+        return not self._stopped and (
+            self._readers or bool(self._holds) or self._attempt is not None
+        )
 
     @callback
     def _on_demand(self, readers: bool) -> None:
@@ -145,7 +185,7 @@ class LiveSession:
 
     @callback
     def _idle_expired(self) -> None:
-        """Close the Live Session after IDLE_TIMEOUT without a reader."""
+        """Close the Live Session after IDLE_TIMEOUT without demand."""
         self._idle = None
         self._stopping = self._end()
         self._stopping.cancel()
@@ -161,44 +201,26 @@ class LiveSession:
         return runner
 
     async def _run(self, previous: asyncio.Task | None) -> None:
-        """Keep media flowing while it is wanted, reconnecting with backoff."""
+        """Keep media flowing while it is wanted; a hold outlasts unexpected errors."""
         if previous is not None:
             await asyncio.wait({previous})
-        delay = RECONNECT_BACKOFF
+        self._delay = RECONNECT_BACKOFF
+        self._died_young = False
         try:
             while True:
-                lost = asyncio.Event()
                 try:
-                    agent = await self._connect(lost)
-                except _FAILURES as exc:
-                    reason = self._reason(exc)
-                    self._failed(reason)
-                    self._settle(LiveViewError(reason))
-                    if not self._wanted:
-                        break
-                    woken = await self._back_off(delay)
-                    if not self._wanted:
-                        break
-                    delay = (
-                        RECONNECT_BACKOFF
-                        if woken
-                        else min(2 * delay, RECONNECT_BACKOFF_MAX)
+                    await self._keep_streaming()
+                    break
+                except Exception:
+                    if not self._holds:
+                        raise
+                    _LOGGER.exception(
+                        "Live view for %s stopped unexpectedly", self._device.name
                     )
-                    continue
-                delay = RECONNECT_BACKOFF
-                try:
-                    self._device.clear_warning("live_view")
-                    self._set_state(True)
-                    self._settle(None)
-                    self._ready = True
-                    self._follow_demand()
-                    await lost.wait()
-                    _LOGGER.debug("Live view for %s lost the camera", self._device.name)
-                finally:
-                    self._ready = False
-                    await agent.stop()
+                self._settle(LiveViewError("The Live Session closed"))
                 self._set_state(False)
                 self._rtsp.discontinuity()
+                await self._back_off()
                 if not self._wanted:
                     break
         finally:
@@ -206,22 +228,66 @@ class LiveSession:
             if self._runner is asyncio.current_task():
                 self._end()
 
-    async def _back_off(self, delay: float) -> bool:
-        """Wait out the delay; return True when a change in demand cut it short."""
+    async def _keep_streaming(self) -> None:
+        """Connect and reconnect with backoff until media is no longer wanted."""
+        while True:
+            lost = asyncio.Event()
+            try:
+                agent = await self._connect(lost)
+            except _FAILURES as exc:
+                reason = self._reason(exc)
+                self._failed(reason)
+                self._settle(LiveViewError(reason))
+                if not self._wanted:
+                    break
+                await self._back_off()
+                if not self._wanted:
+                    break
+                continue
+            opened = self._hass.loop.time()
+            try:
+                self._device.clear_warning("live_view")
+                self._set_state(True)
+                self._settle(None)
+                self._ready = True
+                self._follow_demand()
+                await lost.wait()
+                _LOGGER.debug("Live view for %s lost the camera", self._device.name)
+            finally:
+                self._ready = False
+                await agent.stop()
+            self._set_state(False)
+            self._rtsp.discontinuity()
+            if not self._wanted:
+                break
+            if not self._holds or self._hass.loop.time() - opened >= STABLE_SESSION:
+                self._delay = RECONNECT_BACKOFF
+                self._died_young = False
+            elif not self._died_young:
+                self._died_young = True
+            else:
+                await self._back_off()
+                if not self._wanted:
+                    break
+
+    async def _back_off(self) -> None:
+        """Wait out the delay, which then grows unless new demand cut it short."""
         self._backoff = asyncio.Event()
         try:
-            async with asyncio.timeout(delay):
+            async with asyncio.timeout(self._delay):
                 await self._backoff.wait()
         except TimeoutError:
-            return False
+            self._delay = min(2 * self._delay, RECONNECT_BACKOFF_MAX)
+        else:
+            self._delay = RECONNECT_BACKOFF
         finally:
             self._backoff = None
-        return True
 
     async def _connect(self, lost: asyncio.Event) -> IceAgent:
         """Open one connection: stream/query, Signalling, ICE, the first keyframe."""
         if self._device.camera_off:
             raise LiveViewError("The camera is switched off")
+        self._pre_roll.discontinuity()
         signal_url = await self._stream_query()
         local_addresses = await self._local_addresses()
         offer = sdp.build_offer()
@@ -314,15 +380,17 @@ class LiveSession:
     def _on_rtp(
         self, depacketiser: Depacketiser, flowing: asyncio.Event, datagram: bytes
     ) -> None:
-        """Forward media to the RTSP stream; keep the last keyframe."""
+        """Forward media to the RTSP stream and the Pre-Roll; keep the last keyframe."""
         for event in depacketiser.feed(datagram):
             if isinstance(event, VideoFrame) and event.clock is not None:
                 self._rtsp.push_video(event.data, event.clock, event.keyframe)
+                self._pre_roll.push_video(event.data, event.clock, event.keyframe)
                 if event.keyframe:
                     self._keyframe = event.data
                     flowing.set()
             elif isinstance(event, AudioChunk) and event.clock is not None:
                 self._rtsp.push_audio(event.data, event.clock)
+                self._pre_roll.push_audio(event.data, event.clock)
 
     def _reason(self, exc: Exception) -> str:
         """Return the reason to show for a failed attempt, free of any secret."""
