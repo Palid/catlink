@@ -6,6 +6,7 @@ from custom_components.catlink import (
     binary_sensor,
     button,
     camera,
+    event,
     select,
     sensor,
     switch,
@@ -18,10 +19,12 @@ from custom_components.catlink.const import (
     CONF_PHONE_IAC,
     CONF_UPDATE_INTERVAL,
     DOMAIN,
+    SIGNAL_CAMERA_ACTIVITY,
     SUPPORTED_DOMAINS,
 )
 from custom_components.catlink.devices.litterbox import LitterBox
 from custom_components.catlink.entities.camera import CatlinkCameraEntity
+from custom_components.catlink.entities.event import CatlinkEventEntity
 from custom_components.catlink.entities.registry import DOMAIN_ENTITY_CLASSES
 from custom_components.catlink.entities.sensor import CatlinkSensorEntity
 import pytest
@@ -31,6 +34,7 @@ from homeassistant.config_entries import ConfigEntryState
 from homeassistant.const import CONF_DEVICES
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers.dispatcher import async_dispatcher_send
 
 DEVICE_UNIQUE_ID = "LITTER_BOX_599_AABBCCDDEEFF-error"
 # A camera needs a Scooper Pro Ultra and its Live Session; test_camera.py covers it.
@@ -146,6 +150,7 @@ async def test_platforms_loaded(init_integration: MockConfigEntry) -> None:
             "number",
             "time",
             "camera",
+            "event",
         ]
 
 
@@ -225,9 +230,43 @@ async def test_all_platforms_have_setup_entry(
         ("button", button),
         ("time", time),
         ("camera", camera),
+        ("event", event),
     ]:
         assert hasattr(module, "async_setup_entry")
         assert callable(module.async_setup_entry)
+
+
+@pytest.mark.usefixtures("enable_custom_integrations")
+async def test_activity_reaches_only_its_own_device(
+    hass: HomeAssistant, init_integration: MockConfigEntry
+) -> None:
+    """Test one Device's camera activity fires its own event, until that is removed."""
+    mine, other = (
+        CatlinkEventEntity(
+            "camera_activity",
+            LitterBox(
+                {"id": mac, "mac": mac, "deviceName": mac, "deviceType": "T"},
+                MagicMock(),
+            ),
+        )
+        for mac in ("AABBCCDDEEFF", "112233445566")
+    )
+    await _add_entity(hass, init_integration, "event", mine)
+    await _add_entity(hass, init_integration, "event", other)
+
+    async_dispatcher_send(
+        hass, SIGNAL_CAMERA_ACTIVITY.format("T_AABBCCDDEEFF"), 36.0, 32.0
+    )
+    await hass.async_block_till_done()
+    assert mine.state is not None
+    assert other.state is None
+
+    await other.async_remove()
+    async_dispatcher_send(
+        hass, SIGNAL_CAMERA_ACTIVITY.format("T_112233445566"), 36.0, 32.0
+    )
+    await hass.async_block_till_done()
+    assert other.state is None
 
 
 def test_registry_includes_camera() -> None:

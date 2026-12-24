@@ -21,7 +21,7 @@ from custom_components.catlink.const import (
 )
 from custom_components.catlink.modules.account import Account
 from custom_components.catlink.modules.aliyun_channel import AliyunRequestFailed
-from custom_components.catlink.modules.live_view import sdp, session as live
+from custom_components.catlink.modules.live_view import activity, sdp, session as live
 from custom_components.catlink.modules.live_view.ice import IceAgent
 from custom_components.catlink.modules.live_view.rtsp import RtspServer
 from custom_components.catlink.modules.live_view.session import LiveSession
@@ -31,6 +31,9 @@ from homeassistant.const import CONF_PASSWORD, CONF_TOKEN
 from homeassistant.core import HomeAssistant
 
 from .live_view_fakes import (
+    CAMERA_PPS,
+    CAMERA_SPS,
+    CAMERA_VPS,
     LOOPBACK,
     PPS,
     PUBLIC,
@@ -49,6 +52,7 @@ from .live_view_fakes import (
     message,
     nal,
     p_frame,
+    p_slice,
     packet,
     play,
     rtp,
@@ -140,6 +144,20 @@ class MediaCamera(FakeCamera):
         """Send one datagram to the viewer on the shared sequence."""
         self.transport.sendto(datagram, self.viewer)
         self.seq += 1
+
+
+class SteppingCamera(MediaCamera):
+    """A camera whose P-frame QP steps down once, half a second to a frame."""
+
+    STEP = 30
+
+    def _frame(self, access_unit: bytes, clock: int, *, keyframe: bool) -> None:
+        """Send slices the activity detector can read."""
+        if keyframe:
+            access_unit = annex_b(CAMERA_VPS, CAMERA_SPS, CAMERA_PPS, self.idr)
+        else:
+            access_unit = annex_b(p_slice(36 if self.frames < self.STEP else 20))
+        super()._frame(access_unit, CLOCK + 500 * self.frames, keyframe=keyframe)
 
 
 class CameraSignalling(FakeSignallingServer):
@@ -559,6 +577,105 @@ async def test_loss_reconnects_behind_a_discontinuity(
     assert channel.calls == [stream_query("IOT-d1")] * 2
     assert states == [True, False, True]
     assert session.streaming
+
+
+@pytest.mark.parametrize(("cool_down_ms", "fires"), [(60_000, 1), (0, 2)])
+async def test_activity_is_reported_and_a_reconnect_keeps_the_cool_down(
+    start_session,
+    device: FakeDevice,
+    signalling: CameraSignalling,
+    connect,
+    cool_down_ms: int,
+    fires: int,
+) -> None:
+    """A QP step is reported once; the next connection's falls in the cool-down."""
+    session = await start_session(device)
+    steps: list[tuple[float, float]] = []
+    session.async_add_activity_listener(lambda *step: steps.append(step))
+    seen = SteppingCamera.STEP + 20
+    with (
+        patch(f"{__name__}.MediaCamera", SteppingCamera),
+        patch.object(activity, "COOL_DOWN_MS", cool_down_ms),
+    ):
+        await play(connect, session.rtsp_url)
+        await until(lambda: steps, 5)
+        ((baseline, stepped),) = steps
+        assert baseline == 36
+        assert stepped <= 33
+        signalling.cameras[0].answering = False
+        await until(
+            lambda: len(signalling.cameras) == 2 and signalling.cameras[1].frames > seen,
+            5,
+        )
+
+    assert len(steps) == fires
+
+
+async def test_loss_restarts_the_activity_warm_up(
+    start_session, device: FakeDevice, signalling: CameraSignalling, connect
+) -> None:
+    """A lost camera is a gap to the detector, whatever the next camera's clock."""
+    session = await start_session(device)
+    with patch.object(session, "_activity") as detector:
+        await play(connect, session.rtsp_url)
+        await until(lambda: detector.feed.called)
+        detector.discontinuity.assert_not_called()
+        signalling.cameras[0].answering = False
+        await until(lambda: len(signalling.cameras) == 2, 3)
+
+        detector.discontinuity.assert_called_once()
+
+
+async def test_an_unexpected_error_restarts_the_activity_warm_up(
+    start_session, channel: FakeChannel, device: FakeDevice
+) -> None:
+    """A crash behind a hold is a gap to the detector too."""
+    session = await start_session(device)
+    answer = await channel.async_request("", "", {})
+    with (
+        patch.object(session, "_activity") as detector,
+        patch.object(
+            channel, "async_request", side_effect=[RuntimeError("unexpected"), answer]
+        ),
+    ):
+        session.async_hold()
+        await until(lambda: session.streaming, 3)
+
+        detector.discontinuity.assert_called_once()
+
+
+async def test_a_held_session_reports_activity_before_and_after_a_restart(
+    start_session, device: FakeDevice
+) -> None:
+    """A hold is enough for the detector, and a listener outlives stop and start."""
+    session = await start_session(device)
+    steps: list[tuple[float, float]] = []
+    session.async_add_activity_listener(lambda *step: steps.append(step))
+    with (
+        patch(f"{__name__}.MediaCamera", SteppingCamera),
+        patch.object(activity, "COOL_DOWN_MS", 0),
+    ):
+        session.async_hold()
+        await until(lambda: len(steps) == 1, 5)
+
+        await session.async_stop()
+        await session.async_start()
+        session.async_hold()
+        await until(lambda: len(steps) == 2, 5)
+
+
+async def test_removed_activity_listener_is_not_called(
+    start_session, device: FakeDevice
+) -> None:
+    """The remover stops the calls."""
+    session = await start_session(device)
+    steps: list[tuple[float, float]] = []
+    remove = session.async_add_activity_listener(lambda *step: steps.append(step))
+    session._activity_detected(36.0, 32.0)
+    remove()
+    session._activity_detected(36.0, 32.0)
+
+    assert steps == [(36.0, 32.0)]
 
 
 async def test_sign_in_paused_fails_cleanly_without_signing_in(

@@ -402,6 +402,30 @@ def p_frame(size: int = 32) -> bytes:
     return annex_b(nal(1, size))
 
 
+# The parameter sets the Scooper Pro Ultra sends with every keyframe.
+CAMERA_VPS = bytes.fromhex("40010c01ffff214000000300900000030000030096250240")
+CAMERA_SPS = bytes.fromhex(
+    "420101214000000300900000030000030096a005a20050167aee44a1735010101040000003004000000303c2"
+)
+CAMERA_PPS = bytes.fromhex("4401c0f3c0e6d9")
+
+
+def ue(value):
+    """Return an unsigned Exp-Golomb code as a bit string."""
+    code = f"{value + 1:b}"
+    return "0" * (len(code) - 1) + code
+
+
+def p_slice(qp, *, first="1", slice_type=1, references="0" + ue(1) + ue(0), override="0"):
+    """Build a P slice header the way the camera does, up to its QP."""
+    delta = qp - 26
+    bits = first + ue(0) + ue(slice_type) + f"{2:010b}" + references + ue(1) + "1"
+    bits += "1" + override + "1" + ue(0) + ue(2 * delta - 1 if delta > 0 else -2 * delta)
+    bits += "1"
+    bits += "0" * (-len(bits) % 8)
+    return b"\x02\x01" + int(bits, 2).to_bytes(len(bits) // 8, "big")
+
+
 def rtp(packet: bytes) -> SimpleNamespace:
     """Decode an RTP packet's fixed header."""
     first, second, sequence, timestamp, ssrc = struct.unpack("!BBHII", packet[:12])

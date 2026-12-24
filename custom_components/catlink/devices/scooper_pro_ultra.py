@@ -10,9 +10,12 @@ from typing import TYPE_CHECKING
 
 from aiohttp import ClientError
 
+from homeassistant.core import callback
 from homeassistant.exceptions import ConfigEntryAuthFailed, HomeAssistantError
+from homeassistant.helpers.dispatcher import async_dispatcher_send
+from homeassistant.util import dt as dt_util
 
-from ..const import _LOGGER, EVENT_VISIT_REASSIGNED
+from ..const import _LOGGER, DOMAIN, EVENT_VISIT_REASSIGNED, SIGNAL_CAMERA_ACTIVITY
 from ..helpers import SignInPausedError, format_api_error, optional_int
 from ..models.additional_cfg import AdditionalDeviceConfig
 from ..models.api.device import LitterDeviceInfo
@@ -38,6 +41,11 @@ API_LITTER_RESET = "token/visualScooper/litter/reset"
 API_DEODORANT_RESET = "token/visualScooper/deodorant/reset"
 API_PET_WEIGHT_AUTO_UPDATE = "token/visualScooper/pet/weight/autoUpdate"
 API_MODIFY_VISIT = "token/litterbox/stats/log/modifyData"
+
+# Seconds; the burst outlasts the detector's cool-down and warm-up after a step.
+WEIGHT_BURST_INTERVAL = 5
+WEIGHT_BURST_DURATION = 75
+WEIGHT_READ_TIMEOUT = 15
 
 DEFAULT_QUIET_START = time(23, 0)
 DEFAULT_QUIET_END = time(7, 0)
@@ -81,6 +89,11 @@ class ScooperProUltraDevice(LitterDevice):
         self.thing_properties: dict = {}
         self._visit_pets: dict[str, str | None] = {}
         self._logs_lock = asyncio.Lock()
+        self._properties_requested = 0
+        self._properties_applied = 0
+        self._weight_read_at: str | None = None
+        self._weight_burst: asyncio.Task | None = None
+        self._weight_burst_reads = 0
 
     async def async_init(self) -> None:
         """Initialize the device, its schedule list and about info."""
@@ -278,6 +291,10 @@ class ScooperProUltraDevice(LitterDevice):
         """Return the abnormal-state reason as an attribute."""
         return {"reason": ABNORMAL_STATES.get(self._abnormal_state())}
 
+    def weight_attrs(self) -> dict:
+        """Return when the weight was last really read, as an attribute."""
+        return {"read_at": self._weight_read_at}
+
     def _prop_int(self, identifier: str) -> int | None:
         """Return a Thing Property as an int, or unknown when absent or unparseable."""
         return optional_int(self.thing_properties.get(identifier))
@@ -381,6 +398,7 @@ class ScooperProUltraDevice(LitterDevice):
             },
             "weight": {
                 "icon": "mdi:scale",
+                "state_attrs": self.weight_attrs,
             },
             "wifi_signal": {
                 "icon": "mdi:wifi",
@@ -560,6 +578,17 @@ class ScooperProUltraDevice(LitterDevice):
             "camera": {
                 "icon": "mdi:cctv",
                 "name": "Camera",
+            },
+        }
+
+    @property
+    def hass_event(self) -> dict:
+        """Return the device events."""
+        return {
+            "camera_activity": {
+                "icon": "mdi:motion-sensor",
+                "name": "Camera activity",
+                "class": "motion",
             },
         }
 
@@ -850,8 +879,11 @@ class ScooperProUltraDevice(LitterDevice):
         self._handle_listeners()
         return rdt
 
-    async def _async_update_thing_properties(self) -> None:
-        """Read the Aliyun Thing Properties, leaving other devices unaffected on error."""
+    async def _async_update_thing_properties(self) -> bool:
+        """Read the Aliyun Thing Properties; return whether an answer was applied.
+
+        An unreachable or rejecting Aliyun Channel leaves other devices unaffected.
+        """
         iot_id = self.iot_id
         if not iot_id:
             self.warn_once(
@@ -859,10 +891,19 @@ class ScooperProUltraDevice(LitterDevice):
                 "No iotId on briefInfo for %s; skipping Aliyun Channel",
                 self.name,
             )
-            return
+            return False
         try:
             channel = await self.account.async_aliyun_channel()
-            self.thing_properties = await channel.async_get_properties(iot_id)
+            self._properties_requested += 1
+            request = self._properties_requested
+            properties = await channel.async_get_properties(iot_id)
+            # Reads overlap, and an older answer must not replace a newer one.
+            applied = request > self._properties_applied
+            if applied:
+                self._properties_applied = request
+                self.thing_properties = properties
+                if properties.get("DeviceWeihgt") is not None:
+                    self._weight_read_at = dt_util.utcnow().isoformat()
         except AliyunAuthFailed as exc:
             if self.account.sign_in_paused:
                 raise SignInPausedError("CatLink sign-in is paused") from exc
@@ -874,8 +915,48 @@ class ScooperProUltraDevice(LitterDevice):
                 self.name,
                 exc,
             )
-        else:
-            self.clear_warning("aliyun_unavailable")
+            return False
+        self.clear_warning("aliyun_unavailable")
+        return applied
+
+    @callback
+    def async_camera_activity(self, baseline: float, fast: float) -> None:
+        """Announce a step in the camera's picture and follow the weight closely."""
+        hass = self.account.hass
+        async_dispatcher_send(
+            hass, SIGNAL_CAMERA_ACTIVITY.format(self.registry_id), baseline, fast
+        )
+        self._weight_burst_reads = WEIGHT_BURST_DURATION // WEIGHT_BURST_INTERVAL + 1
+        if self._weight_burst is None:
+            self._weight_burst = hass.async_create_background_task(
+                self._async_weight_burst(), f"{DOMAIN} weight burst", eager_start=False
+            )
+
+    @callback
+    def async_stop_weight_burst(self) -> None:
+        """Stop reading the weight between polls."""
+        if self._weight_burst is not None:
+            self._weight_burst.cancel()
+            self._weight_burst = None
+
+    async def _async_weight_burst(self) -> None:
+        """Read the Thing Properties until the reads run out or the poll must act."""
+        try:
+            while self._weight_burst_reads:
+                self._weight_burst_reads -= 1
+                async with asyncio.timeout(WEIGHT_READ_TIMEOUT):
+                    applied = await self._async_update_thing_properties()
+                if applied:
+                    self._handle_listeners()
+                if self._weight_burst_reads:
+                    await asyncio.sleep(WEIGHT_BURST_INTERVAL)
+        except (HomeAssistantError, ClientError, TimeoutError) as exc:
+            _LOGGER.debug("Weight burst for %s ended: %r", self.name, exc)
+        except Exception:
+            _LOGGER.exception("Weight burst for %s stopped unexpectedly", self.name)
+        finally:
+            if self._weight_burst is asyncio.current_task():
+                self._weight_burst = None
 
     async def update_timings(self) -> list:
         """Update the timed cleaning schedule list."""

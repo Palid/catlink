@@ -127,6 +127,7 @@ The Scooper Pro Ultra reports its live status and takes its cleaning commands on
 | Number | `clean_delay` (1–60 min), `full_bin_threshold` (level 1–4), `levelling_duration` (level 1–4) | Aliyun Channel |
 | Time | `quiet_start`, `quiet_end` (the quiet-mode hours) | CatLink Cloud |
 | Camera | `camera`, live video and sound (see [Camera live view](#camera-live-view)) | set up over the Aliyun Channel, media over your LAN |
+| Event | `camera_activity`, a sudden change in the camera's picture (see [Camera activity](#camera-activity)) | worked out from the camera's video in Home Assistant |
 | Service | `catlink.record_clip` (see [Camera live view](#camera-live-view)) | media over your LAN |
 | Service | `catlink.add_timing`, `catlink.update_timing`, `catlink.remove_timing`, `catlink.toggle_timing` (see [Services](#scooper-pro-ultra-schedules)) | CatLink Cloud |
 | Service | `catlink.correct_visit` (see [Services](#correcting-which-cat-made-a-visit)) | CatLink Cloud |
@@ -437,6 +438,27 @@ The clip starts at the keyframe before the lookback, so up to about 1.5 seconds 
 - Home Assistant's `ffmpeg`, `network` and `stream` integrations, which load automatically.
 
 Not yet known: how long one session can last, whether the phone app can watch while Home Assistant does, and whether a switched-off camera would wake up for a viewer.
+
+### Camera activity
+
+`event.visual_pro_ultra_<last 4 of the MAC>_camera_activity` fires when the camera's picture changes suddenly, usually one to two seconds after the change. Use it to act on a cat's arrival sooner than the weight sensor allows.
+
+- **What sets it off.** Any sudden change of the whole picture: the box's lamp coming on when a cat arrives, a cat moving in daylight, the drum turning, a hand refilling the litter, or a light being switched in the room. It cannot tell these apart, and it also fires when a cat leaves. Combine it with the `weight` sensor to know whether a cat is inside.
+- **Quiet after each event.** It does not fire again for about 72 seconds: a 60-second pause, then about 12 seconds to learn the new picture. The same 12 seconds pass after the camera starts streaming or reconnects. A cat that arrives in that time is missed, so keep a weight trigger as a fallback.
+- **Only while the camera streams.** Nothing is noticed while the session is closed. That means it works while someone watches or records, or around the clock when **Pre-roll seconds** is above 0 (see **Pre-roll** in [Camera live view](#camera-live-view)). While [sign-in is paused](#one-session-per-account) and the Session has ended, the entity is unavailable like the integration's other entities, so activity then does not reach automations.
+- **Faster weight.** After each event Home Assistant reads the Device's live values over the Aliyun Channel every 5 seconds for 75 seconds, instead of waiting for the next regular update. A new event starts the 75 seconds again. A read that fails or is rejected only skips its turn. The reads end early when sign-in is paused, the authorisation fails, or a read takes longer than 15 seconds; the regular updates go on.
+- **Was the weight really read?** When a read fails, the `weight` sensor keeps its old value. Its `read_at` attribute is the time of the last successful read, in UTC, and is empty until there has been one. That is when the cloud answered with a weight, not when the Device measured it, so a Device that has lost its cloud connection can still look freshly read. Treat a weight that is not a number, such as `unknown` or `unavailable`, as not known, never as 0. An automation should take a flat weight to mean "no cat" only when `read_at` is recent, for example `{{ now() - as_datetime(state_attr('sensor.visual_pro_ultra_xxxx_weight', 'read_at'), as_datetime(0)) < timedelta(seconds=30) }}`.
+- **Made for this camera.** The detector reads how coarsely the camera compresses each frame, without decoding the video, and is tuned for the Scooper Pro Ultra. If the camera's video format ever changes in a way it does not know, it stays silent.
+
+The state is the time of the last event. Its attributes are `event_type` (always `activity`), `baseline_qp` (the usual compression level before the change) and `fast_qp` (the level just after it). In an automation, ignore the entity coming back from unavailable, which is not a new event:
+
+```yaml
+trigger:
+  - platform: state
+    entity_id: event.visual_pro_ultra_xxxx_camera_activity
+    not_from: unavailable
+    not_to: unavailable
+```
 
 ## Where the camera's video goes (and keeping it off the cloud)
 
