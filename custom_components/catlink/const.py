@@ -46,6 +46,9 @@ DEFAULT_PRE_ROLL_SECONDS = 0
 
 DEFAULT_API_BASE = "https://app.catlinks.cn/api/"
 
+# Dispatcher signal of a camera's activity detector, by the Device's registry id.
+SIGNAL_CAMERA_ACTIVITY = "catlink_camera_activity_{}"
+
 # Device types pre-selected by default in the config flow (they have real controls).
 SUPPORTED_DEVICE_TYPES = frozenset(
     {"C08", "SCOOPER", "LITTER_BOX_599", "FEEDER", "PUREPRO", "VISUAL_PRO_ULTRA"}
@@ -124,6 +127,7 @@ SUPPORTED_DOMAINS = [
     "number",
     "time",
     "camera",
+    "event",
 ]
 
 ACCOUNT_SCHEMA = vol.Schema(

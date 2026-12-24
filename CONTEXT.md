@@ -79,3 +79,7 @@ _Avoid_: recording (what `camera.record` makes), snapshot
 **Signalling**:
 The cloud-brokered exchange of offer, answer and candidates that sets up a Live Session. It carries no media.
 _Avoid_: handshake, negotiation channel
+
+**Camera Activity**:
+A sudden, lasting change in the whole of a camera's picture during a Live Session, such as the litter box's lamp coming on or its drum turning. It says that something changed, not that a Cat arrived or left.
+_Avoid_: motion, cat detection, visit

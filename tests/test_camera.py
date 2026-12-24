@@ -19,6 +19,7 @@ from custom_components.catlink.const import (
     CONF_PRE_ROLL_SECONDS,
     DOMAIN,
 )
+from custom_components.catlink.devices import scooper_pro_ultra
 from custom_components.catlink.modules.live_view import session as live_view
 from custom_components.catlink.modules.live_view.session import LiveSession
 import pytest
@@ -35,21 +36,30 @@ from homeassistant.components.camera.webrtc import (
     CameraWebRTCProvider,
     async_register_webrtc_provider,
 )
+from homeassistant.components.event import EventDeviceClass
 from homeassistant.components.ffmpeg import get_ffmpeg_manager
 from homeassistant.components.stream import Orientation
 from homeassistant.const import (
     CONF_PASSWORD,
     EVENT_HOMEASSISTANT_STARTED,
     STATE_UNAVAILABLE,
+    STATE_UNKNOWN,
 )
 from homeassistant.core import CoreState, HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
-from homeassistant.helpers import entity_platform, entity_registry as er
+from homeassistant.helpers import (
+    entity_platform,
+    entity_registry as er,
+    issue_registry as ir,
+)
+from homeassistant.helpers.template import Template
 from homeassistant.setup import async_setup_component
 
 from .live_view_fakes import keyframe, p_frame, play, until
 
 CAMERA_ENTITY_ID = "camera.visual_pro_ultra_eeff_camera"
+ACTIVITY_ENTITY_ID = "event.visual_pro_ultra_eeff_camera_activity"
+WEIGHT_ENTITY_ID = "sensor.visual_pro_ultra_eeff_weight"
 SIGN_IN_ENTITY_ID = "switch.catlink_sign_in"
 CREATE_STREAM = "custom_components.catlink.entities.camera.create_stream"
 RECORD_CLIP = "custom_components.catlink.entities.camera.async_record_clip"
@@ -141,7 +151,13 @@ class FakeCloud:
                 },
             }
         elif url.endswith("/thing/properties/get"):
-            body = {"code": 200, "data": {"SleepMode": {"value": self.sleep_mode}}}
+            body = {
+                "code": 200,
+                "data": {
+                    "SleepMode": {"value": self.sleep_mode},
+                    "DeviceWeihgt": {"value": "4300"},
+                },
+            }
         elif url.endswith("/vision/customer/stream/query"):
             self.stream_queries += 1
             body = self.stream_query_answer
@@ -250,6 +266,136 @@ async def test_one_camera_per_pro_ultra(hass: HomeAssistant, setup_entry) -> Non
     state = hass.states.get(CAMERA_ENTITY_ID)
     assert state.state == CameraState.IDLE
     assert state.attributes["supported_features"] == CameraEntityFeature.STREAM
+
+
+async def test_camera_activity_fires_the_event_and_the_weight_burst(
+    hass: HomeAssistant, setup_entry
+) -> None:
+    """Test only the Pro Ultra gets the event entity, and a QP step reaches it."""
+    entry = await setup_entry()
+    events = [
+        (e.entity_id, e.unique_id)
+        for e in er.async_entries_for_config_entry(er.async_get(hass), entry.entry_id)
+        if e.domain == "event"
+    ]
+    assert events == [
+        (ACTIVITY_ENTITY_ID, "VISUAL_PRO_ULTRA_AABBCCDDEEFF-camera_activity")
+    ]
+    state = hass.states.get(ACTIVITY_ENTITY_ID)
+    assert state.state == STATE_UNKNOWN
+    assert state.attributes["device_class"] == EventDeviceClass.MOTION
+    assert state.attributes["event_types"] == ["activity"]
+    device = camera_entity(hass)._device
+    session = live_session(hass)
+
+    session._activity_detected(36.0, 32.7333)
+    await hass.async_block_till_done()
+
+    state = hass.states.get(ACTIVITY_ENTITY_ID)
+    assert state.state != STATE_UNKNOWN
+    assert state.attributes["event_type"] == "activity"
+    assert state.attributes["baseline_qp"] == 36.0
+    assert state.attributes["fast_qp"] == 32.7
+    burst = device._weight_burst
+    assert not burst.done()
+
+    await hass.config_entries.async_unload(entry.entry_id)
+    await asyncio.wait({burst}, timeout=1)
+    assert burst.cancelled()
+    session._activity_detected(36.0, 32.7333)
+    assert device._weight_burst is None
+
+
+@pytest.mark.parametrize("change", ["rename", "reload"])
+async def test_camera_activity_survives_a_rename_and_a_reload(
+    hass: HomeAssistant, setup_entry, change: str
+) -> None:
+    """Test the camera entity added again is connected once, with no burst left."""
+    entry = await setup_entry()
+    before = live_session(hass)
+    device = camera_entity(hass)._device
+    before._activity_detected(36.0, 32.0)
+    burst = device._weight_burst
+
+    if change == "rename":
+        er.async_get(hass).async_update_entity(
+            CAMERA_ENTITY_ID, new_entity_id="camera.renamed"
+        )
+        await hass.async_block_till_done()
+        session = before
+    else:
+        await hass.config_entries.async_reload(entry.entry_id)
+        await hass.async_block_till_done()
+        session = live_session(hass)
+        assert not before._activity_listeners
+    await asyncio.wait({burst}, timeout=1)
+    assert burst.cancelled()
+    assert device._weight_burst is None
+
+    assert len(session._activity_listeners) == 1
+    session._activity_detected(30.0, 36.0)
+    await hass.async_block_till_done()
+    assert hass.states.get(ACTIVITY_ENTITY_ID).attributes["baseline_qp"] == 30.0
+    assert device._weight_burst is not None
+
+
+async def test_hanging_sign_in_during_a_burst_happens_once(
+    hass: HomeAssistant, setup_entry, fake_cloud
+) -> None:
+    """Test a burst that needs a sign-in which hangs gives up without trying again."""
+    await setup_entry()
+    device = camera_entity(hass)._device
+    account = device.account
+    sign_ins = []
+
+    async def request(method, url, **kwargs):
+        """Hang every sign-in."""
+        if url.endswith("login/password"):
+            sign_ins.append(url)
+            await asyncio.Event().wait()
+        return await fake_cloud.request(method, url, **kwargs)
+
+    fake_cloud.valid_tokens.clear()
+    account.http.request = request
+    account._aliyun._issued_at = 0
+    with (
+        patch.object(scooper_pro_ultra, "WEIGHT_READ_TIMEOUT", 0.02),
+        patch.object(scooper_pro_ultra, "WEIGHT_BURST_INTERVAL", 0.01),
+        patch.object(scooper_pro_ultra, "WEIGHT_BURST_DURATION", 0.1),
+    ):
+        device.async_camera_activity(36.0, 32.0)
+        await device._weight_burst
+
+    assert len(sign_ins) == 1
+    assert len(account._eviction_times) == 1
+    assert not ir.async_get(hass).issues
+
+
+async def test_weight_says_when_it_was_read(
+    hass: HomeAssistant, setup_entry, fake_cloud
+) -> None:
+    """Test a template can parse the weight's read_at, which a failed read keeps."""
+    await setup_entry()
+    device = camera_entity(hass)._device
+    recent = Template(
+        f"{{{{ now() - as_datetime(state_attr('{WEIGHT_ENTITY_ID}', 'read_at'),"
+        " as_datetime(0)) < timedelta(seconds=30) }}",
+        hass,
+    )
+    read_at = hass.states.get(WEIGHT_ENTITY_ID).attributes["read_at"]
+    assert isinstance(read_at, str)
+    assert read_at.endswith("+00:00")
+    assert recent.async_render() is True
+
+    device.account.http.post = AsyncMock(return_value=_response(AUTH_ERROR))
+    await device.update_device_detail()
+    await hass.async_block_till_done()
+
+    assert hass.states.get(WEIGHT_ENTITY_ID).attributes["read_at"] == read_at
+
+    device._weight_read_at = None
+    device._handle_listeners()
+    assert recent.async_render() is False
 
 
 async def test_stream_source_is_the_rtsp_url_without_opening_a_session(

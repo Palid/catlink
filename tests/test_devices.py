@@ -5,6 +5,7 @@ from datetime import time
 from unittest.mock import AsyncMock, MagicMock, patch
 
 from custom_components.catlink.cats.cat import Cat
+from custom_components.catlink.devices import scooper_pro_ultra
 from custom_components.catlink.devices.base import Device
 from custom_components.catlink.devices.c08 import C08Device
 from custom_components.catlink.devices.feeder import FeederDevice
@@ -21,7 +22,7 @@ from custom_components.catlink.modules.aliyun_channel import (
     AliyunSessionExpired,
 )
 import pytest
-from aiohttp import ServerDisconnectedError
+from aiohttp import ClientError, ServerDisconnectedError
 
 from homeassistant.exceptions import ConfigEntryAuthFailed, HomeAssistantError
 
@@ -2256,6 +2257,300 @@ class TestScooperProUltraAliyun:
         await device.update_device_detail()
 
         mock_coordinator.account.async_aliyun_channel.assert_not_called()
+
+
+class TestWeightBurst:
+    """Tests for the faster weight reads after camera activity."""
+
+    READS = 16
+
+    @pytest.fixture
+    def burst_device(self, hass, mock_coordinator, sample_pro_ultra_data):
+        """Return a ready Device, its channel and its entity listener."""
+        mock_coordinator.account.hass = hass
+        device, channel = _pro_ultra_ready(
+            sample_pro_ultra_data, mock_coordinator, {"DeviceWeihgt": "4300"}
+        )
+        device.thing_properties = {}
+        listener = MagicMock()
+        device.listeners["weight"] = listener
+        yield device, channel, listener
+        device.async_stop_weight_burst()
+
+    @pytest.fixture
+    def sleeps(self):
+        """Replace the wait between reads by one turn of the loop; record each."""
+        sleep = asyncio.sleep
+        waits: list[float] = []
+
+        async def no_wait(delay: float) -> None:
+            """Record the delay and only yield."""
+            waits.append(delay)
+            await sleep(0)
+
+        with patch.object(asyncio, "sleep", no_wait):
+            yield waits
+
+    async def test_reads_every_5_s_for_75_s(self, burst_device, sleeps) -> None:
+        """Test one burst reads the properties and notifies the entities each time."""
+        device, channel, listener = burst_device
+
+        device.async_camera_activity(36.0, 32.0)
+        await device._weight_burst
+
+        assert sleeps == [5] * 15
+        assert channel.async_get_properties.await_count == self.READS
+        assert listener.call_count == self.READS
+        assert device.weight == "4300"
+        assert device._weight_burst is None
+        device.account.request.assert_not_called()
+
+    async def test_new_activity_restarts_the_running_burst(
+        self, burst_device, sleeps
+    ) -> None:
+        """Test activity during a burst extends it instead of starting another."""
+        device, channel, listener = burst_device
+        listener.side_effect = lambda: (
+            device.async_camera_activity(36.0, 32.0)
+            if listener.call_count == 10
+            else None
+        )
+
+        device.async_camera_activity(36.0, 32.0)
+        burst = device._weight_burst
+        await burst
+
+        assert channel.async_get_properties.await_count == 10 + self.READS
+        assert device._weight_burst is None
+
+    async def test_activity_never_starts_a_second_burst(
+        self, burst_device, sleeps
+    ) -> None:
+        """Test repeated activity leaves one task doing one burst's reads."""
+        device, channel, _ = burst_device
+        device.async_camera_activity(36.0, 32.0)
+        burst = device._weight_burst
+
+        device.async_camera_activity(36.0, 32.0)
+
+        assert device._weight_burst is burst
+        await burst
+        assert channel.async_get_properties.await_count == self.READS
+
+    async def test_stop_cancels_the_burst(self, burst_device) -> None:
+        """Test a stopped burst reads nothing more, and stopping twice is harmless."""
+        device, channel, _ = burst_device
+        device.async_camera_activity(36.0, 32.0)
+        burst = device._weight_burst
+        await asyncio.sleep(0.01)
+
+        device.async_stop_weight_burst()
+        device.async_stop_weight_burst()
+        await asyncio.wait({burst})
+
+        assert burst.cancelled()
+        channel.async_get_properties.assert_awaited_once()
+
+    @pytest.mark.parametrize(
+        ("error", "paused"),
+        [
+            (AliyunAuthFailed("expired"), False),
+            (AliyunAuthFailed("expired"), True),
+            (SignInPausedError("paused"), False),
+            (ClientError("down"), False),
+        ],
+    )
+    async def test_reported_errors_end_the_burst_quietly(
+        self, burst_device, sleeps, caplog, error, paused
+    ) -> None:
+        """Test an error the regular poll reports ends the burst without a warning."""
+        device, channel, _ = burst_device
+        device.account.sign_in_paused = paused
+        channel.async_get_properties.side_effect = error
+
+        device.async_camera_activity(36.0, 32.0)
+        await device._weight_burst
+
+        channel.async_get_properties.assert_awaited_once()
+        assert device._weight_burst is None
+        assert not [r for r in caplog.records if r.levelname in ("WARNING", "ERROR")]
+
+    async def test_failed_read_skips_a_turn(self, burst_device, sleeps) -> None:
+        """Test a burst goes on after a read the Aliyun Channel could not make."""
+        device, channel, _ = burst_device
+        channel.async_get_properties.side_effect = [
+            AliyunRequestFailed("unreachable"),
+            *[{"DeviceWeihgt": "4300"}] * (self.READS - 1),
+        ]
+
+        device.async_camera_activity(36.0, 32.0)
+        await device._weight_burst
+
+        assert channel.async_get_properties.await_count == self.READS
+        assert device.weight == "4300"
+
+    async def test_unexpected_error_is_logged_not_raised(
+        self, burst_device, sleeps, caplog
+    ) -> None:
+        """Test a bug in a read ends the burst with a logged traceback."""
+        device, channel, _ = burst_device
+        channel.async_get_properties.side_effect = RuntimeError("bug")
+
+        device.async_camera_activity(36.0, 32.0)
+        await device._weight_burst
+
+        assert "stopped unexpectedly" in caplog.text
+
+    @pytest.fixture
+    def slow_first_read(self, burst_device):
+        """Make the first read hang until the returned Event is set."""
+        device, channel, _ = burst_device
+        device.account.request = AsyncMock(
+            return_value={"data": {"deviceInfo": {"iotId": "IOTID26CHAR26CHAR26CHAR26"}}}
+        )
+        release = asyncio.Event()
+
+        async def read(iot_id: str) -> dict:
+            """Answer the first read only once released, the others at once."""
+            if channel.async_get_properties.call_count > 1:
+                return {"DeviceWeihgt": "4300"}
+            await release.wait()
+            return {"DeviceWeihgt": "100"}
+
+        channel.async_get_properties = AsyncMock(side_effect=read)
+        return release
+
+    @pytest.mark.parametrize("caller", ["poll", "write"])
+    async def test_slow_read_delays_no_one_and_its_answer_is_dropped(
+        self, burst_device, slow_first_read, caller
+    ) -> None:
+        """Test a poll and a write finish during the burst's read, and keep theirs."""
+        device, channel, listener = burst_device
+        device.async_camera_activity(36.0, 32.0)
+        await asyncio.sleep(0.01)
+        assert channel.async_get_properties.await_count == 1
+
+        async with asyncio.timeout(1):
+            if caller == "poll":
+                await device.update_device_detail()
+            else:
+                await device._write_thing_property("ChildLock", 1)
+        assert device.weight == "4300"
+
+        notified = listener.call_count
+        read_at = device.weight_attrs()["read_at"]
+        slow_first_read.set()
+        await asyncio.sleep(0.01)
+        assert listener.call_count == notified
+        assert device.weight == "4300"
+        assert device.weight_attrs()["read_at"] == read_at
+
+    async def test_failed_newer_read_does_not_block_an_older_answer(
+        self, burst_device
+    ) -> None:
+        """Test an answer still in flight is applied after a newer read failed."""
+        device, channel, listener = burst_device
+        release = asyncio.Event()
+
+        async def read(iot_id: str) -> dict:
+            """Answer the first read once released; fail the second."""
+            if channel.async_get_properties.call_count > 1:
+                raise AliyunRequestFailed("unreachable")
+            await release.wait()
+            return {"DeviceWeihgt": "4300"}
+
+        channel.async_get_properties = AsyncMock(side_effect=read)
+        device.async_camera_activity(36.0, 32.0)
+        await asyncio.sleep(0.01)
+        assert not await device._async_update_thing_properties()
+        assert device.weight is None
+
+        release.set()
+        await asyncio.sleep(0.01)
+        assert device.weight == "4300"
+        listener.assert_called_once()
+
+    async def test_read_that_hangs_ends_the_burst(
+        self, burst_device, slow_first_read, sleeps, caplog
+    ) -> None:
+        """Test a hanging read ends the burst quietly, and the regular poll goes on."""
+        device, channel, listener = burst_device
+        assert scooper_pro_ultra.WEIGHT_READ_TIMEOUT == 15
+        with patch.object(scooper_pro_ultra, "WEIGHT_READ_TIMEOUT", 0.02):
+            device.async_camera_activity(36.0, 32.0)
+            await device._weight_burst
+
+        channel.async_get_properties.assert_awaited_once()
+        assert device._weight_burst is None
+        listener.assert_not_called()
+        assert not [r for r in caplog.records if r.levelname in ("WARNING", "ERROR")]
+
+        await device.update_device_detail()
+        assert device.weight == "4300"
+
+    async def test_read_at_advances_with_each_successful_read_only(
+        self, burst_device, sleeps, freezer
+    ) -> None:
+        """Test read_at and the entities follow the successful reads of a burst."""
+        device, channel, listener = burst_device
+        seen: list[str] = []
+        listener.side_effect = lambda: seen.append(device.weight_attrs()["read_at"])
+        fails = {3, 4}
+
+        async def read(iot_id: str) -> dict:
+            """Take a second to answer; fail the third and fourth read."""
+            freezer.tick(1)
+            if channel.async_get_properties.call_count in fails:
+                raise AliyunRequestFailed("unreachable")
+            return {"DeviceWeihgt": "4300"}
+
+        channel.async_get_properties = AsyncMock(side_effect=read)
+        freezer.move_to("2026-01-01T00:00:00+00:00")
+        assert device.weight_attrs() == {"read_at": None}
+
+        device.async_camera_activity(36.0, 32.0)
+        await device._weight_burst
+
+        assert seen == [
+            f"2026-01-01T00:00:{second:02}+00:00"
+            for second in range(1, self.READS + 1)
+            if second not in fails
+        ]
+
+    @pytest.mark.parametrize("answer", [{}, {"SleepMode": "0"}])
+    async def test_answer_without_a_weight_leaves_read_at(
+        self, burst_device, freezer, answer
+    ) -> None:
+        """Test an answer that carries no weight is applied but moves no read_at."""
+        device, channel, _ = burst_device
+        freezer.move_to("2026-01-01T00:00:00+00:00")
+        assert await device._async_update_thing_properties()
+
+        freezer.tick(60)
+        channel.async_get_properties.return_value = answer
+        assert await device._async_update_thing_properties()
+
+        assert device.thing_properties == answer
+        assert device.weight is None
+        assert device.weight_attrs() == {"read_at": "2026-01-01T00:00:00+00:00"}
+
+    async def test_failed_poll_leaves_read_at(self, burst_device, freezer) -> None:
+        """Test a poll sets read_at, and one whose read fails still notifies."""
+        device, channel, listener = burst_device
+        device.account.request = AsyncMock(
+            return_value={"data": {"deviceInfo": {"iotId": "IOTID26CHAR26CHAR26CHAR26"}}}
+        )
+        freezer.move_to("2026-01-01T00:00:00+00:00")
+        await device.update_device_detail()
+        assert device.weight_attrs() == {"read_at": "2026-01-01T00:00:00+00:00"}
+
+        freezer.tick(60)
+        channel.async_get_properties.side_effect = AliyunRequestFailed("unreachable")
+        listener.reset_mock()
+        await device.update_device_detail()
+
+        assert device.weight_attrs() == {"read_at": "2026-01-01T00:00:00+00:00"}
+        listener.assert_called()
 
 
 class TestScooperDevice:

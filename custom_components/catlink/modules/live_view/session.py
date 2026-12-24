@@ -14,6 +14,7 @@ from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from ...const import _LOGGER, DOMAIN
 from ..aliyun_channel import AliyunError
 from . import ice, sdp
+from .activity import ActivityDetector
 from .depacketiser import AudioChunk, Depacketiser, VideoFrame
 from .ice import IceAgent, IceError
 from .pre_roll import PreRoll
@@ -71,6 +72,8 @@ class LiveSession:
         self._keyframe: bytes | None = None
         self._attempt: asyncio.Future[None] | None = None
         self._listeners: list[Callable[[], None]] = []
+        self._activity = ActivityDetector(self._activity_detected)
+        self._activity_listeners: list[Callable[[float, float], None]] = []
 
     @property
     def streaming(self) -> bool:
@@ -152,6 +155,20 @@ class LiveSession:
 
         return remove
 
+    @callback
+    def async_add_activity_listener(
+        self, activity: Callable[[float, float], None]
+    ) -> Callable[[], None]:
+        """Call activity with the QP step the detector reports; return its remover."""
+        self._activity_listeners.append(activity)
+
+        @callback
+        def remove() -> None:
+            """Stop calling activity."""
+            self._activity_listeners.remove(activity)
+
+        return remove
+
     @property
     def _wanted(self) -> bool:
         """Return whether a reader, a hold or a caller awaiting an attempt wants media."""
@@ -220,6 +237,7 @@ class LiveSession:
                 self._settle(LiveViewError("The Live Session closed"))
                 self._set_state(False)
                 self._rtsp.discontinuity()
+                self._activity.discontinuity()
                 await self._back_off()
                 if not self._wanted:
                     break
@@ -258,6 +276,7 @@ class LiveSession:
                 await agent.stop()
             self._set_state(False)
             self._rtsp.discontinuity()
+            self._activity.discontinuity()
             if not self._wanted:
                 break
             if not self._holds or self._hass.loop.time() - opened >= STABLE_SESSION:
@@ -388,9 +407,16 @@ class LiveSession:
                 if event.keyframe:
                     self._keyframe = event.data
                     flowing.set()
+                self._activity.feed(event)
             elif isinstance(event, AudioChunk) and event.clock is not None:
                 self._rtsp.push_audio(event.data, event.clock)
                 self._pre_roll.push_audio(event.data, event.clock)
+
+    @callback
+    def _activity_detected(self, baseline: float, fast: float) -> None:
+        """Tell the activity listeners about a step in the picture."""
+        for activity in list(self._activity_listeners):
+            activity(baseline, fast)
 
     def _reason(self, exc: Exception) -> str:
         """Return the reason to show for a failed attempt, free of any secret."""

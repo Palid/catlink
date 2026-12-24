@@ -74,6 +74,10 @@ class CatlinkCameraEntity(Camera, CatlinkEntity):
         self.async_on_remove(
             self._session.async_add_listener(self.async_write_ha_state)
         )
+        self.async_on_remove(
+            self._session.async_add_activity_listener(self._device.async_camera_activity)
+        )
+        self.async_on_remove(self._device.async_stop_weight_burst)
         await super().async_added_to_hass()
         if self._pre_roll_seconds > 0:
             self.async_on_remove(self._session.async_hold())

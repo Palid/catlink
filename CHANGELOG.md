@@ -5,6 +5,8 @@
 ### Added
 - `catlink.correct_visit` service to change which cat a Scooper Pro Ultra visit is labelled with, and the `catlink_visit_reassigned` event, fired for corrections made with the service or in the phone app
 - Pre-roll for the Scooper Pro Ultra's camera: an option that keeps the last seconds of video and sound in memory, with the camera then streaming around the clock over the LAN, and the `catlink.record_clip` action that writes them and the seconds that follow to an MP4 file. With the option at 0, the default, the camera still streams only on demand. A change of the option takes effect after Home Assistant is restarted
+- `camera_activity` event entity for the Scooper Pro Ultra, fired while the camera streams when its picture changes suddenly, such as when a cat's arrival turns the box's lamp on. After each one the weight and the other live values are read every 5 seconds for 75 seconds
+- `read_at` attribute on the Scooper Pro Ultra's `weight` sensor: the time of the last successful read, so that an automation can tell a weight that did not change from one that could not be read. It changes on every successful read, so the sensor now reports a state update each time and a `state` trigger on it without `from` or `to` runs on every read; to trigger on state changes but not on changed attributes, set `to: ~`, or give a `from` or `to`
 
 ### Changed
 - Actions on the Scooper Pro Ultra's camera no longer wait for one another, whether or not a pre-roll is set. On recent Home Assistant versions, a `camera.record` started while another one is running used to record after it; it now fails at once because the stream is already recording
