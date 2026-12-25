@@ -8,6 +8,7 @@ from homeassistant.components.sensor import SensorDeviceClass, SensorStateClass
 from homeassistant.const import UnitOfMass
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.util import dt as dt_util
+from homeassistant.util.unit_conversion import MassConverter
 
 from ..const import DOMAIN
 
@@ -164,8 +165,19 @@ class Cat:
 
     @property
     def toilet_weight_avg(self) -> float | None:
-        """Return the average toilet weight."""
-        return self._summary_section("toilet").get("weightAvg")
+        """Return the average toilet weight in kilograms."""
+        toilet = self._summary_section("toilet")
+        value = toilet.get("weightAvg")
+        tip = toilet.get("weightUnitTip")
+        if not isinstance(tip, str) or tip.strip().lower() != UnitOfMass.POUNDS:
+            return value
+        pounds = self._to_float(value)
+        if pounds is None:
+            return value
+        kilograms = MassConverter.convert(
+            pounds, UnitOfMass.POUNDS, UnitOfMass.KILOGRAMS
+        )
+        return round(kilograms, 3)
 
     @property
     def pee_times(self) -> int | None:
