@@ -51,6 +51,7 @@ def mock_account():
         instance.hass = None
         instance.async_check_auth = AsyncMock()
         instance.async_load_sign_in_paused = AsyncMock()
+        instance.async_apply_units = AsyncMock(return_value=False)
         instance.get_devices = AsyncMock(return_value=[])
         instance.update_interval = __import__("datetime").timedelta(minutes=1)
         instance.get_config = MagicMock(return_value=None)

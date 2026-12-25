@@ -68,6 +68,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     await acc.async_check_auth()
     await coordinator.async_refresh()
     _adopt_account_id(hass, entry, acc)
+    if await acc.async_apply_units():
+        await coordinator.async_refresh()
 
     uid = account_uid(entry.data)
     hass.data[DOMAIN][CONF_ACCOUNTS][uid] = acc

@@ -61,6 +61,7 @@ async def _setup_entry(hass: HomeAssistant, phone: str, entry_id: str) -> MockCo
         account.account_id = ""
         account.async_check_auth = AsyncMock()
         account.async_load_sign_in_paused = AsyncMock()
+        account.async_apply_units = AsyncMock(return_value=False)
 
         coordinator = mock_coordinator_cls.return_value
         coordinator.name = f"{DOMAIN}-86-{phone}-devices"

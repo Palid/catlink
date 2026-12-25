@@ -30,10 +30,14 @@ from homeassistant.helpers.selector import (
 )
 
 from .const import (
+    ACCOUNT_UNITS_IMPERIAL,
+    ACCOUNT_UNITS_KEEP,
+    ACCOUNT_UNITS_METRIC,
     ALIYUN_CHANNEL_DEVICE_TYPES,
     CAMERA_CODEC_H264,
     CAMERA_CODEC_H265,
     CONF_ACCOUNT_ID,
+    CONF_ACCOUNT_UNITS,
     CONF_ALIYUN_CLOUD_KEY,
     CONF_ALIYUN_CLOUD_SECRET,
     CONF_API_BASE,
@@ -47,6 +51,7 @@ from .const import (
     CONF_PRE_ROLL_SECONDS,
     CONF_SWITCH_IDENTIFIER,
     CONF_UPDATE_INTERVAL,
+    DEFAULT_ACCOUNT_UNITS,
     DEFAULT_PRE_ROLL_SECONDS,
     DEVICE_SUPPORT_LABELS,
     DOMAIN,
@@ -499,7 +504,7 @@ class CatlinkOptionsFlowHandler(OptionsFlowWithReload):
     async def async_step_init(
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
-        """Manage device selection and refresh interval."""
+        """Manage device selection, refresh interval and the Account's units."""
         if user_input is not None:
             if any(
                 self._device_types.get(did) in ALIYUN_CHANNEL_DEVICE_TYPES
@@ -572,6 +577,22 @@ class CatlinkOptionsFlowHandler(OptionsFlowWithReload):
                             step=30,
                             mode=NumberSelectorMode.BOX,
                             unit_of_measurement="s",
+                        )
+                    ),
+                    vol.Optional(
+                        CONF_ACCOUNT_UNITS,
+                        default=self.config_entry.options.get(
+                            CONF_ACCOUNT_UNITS, DEFAULT_ACCOUNT_UNITS
+                        ),
+                    ): SelectSelector(
+                        SelectSelectorConfig(
+                            options=[
+                                ACCOUNT_UNITS_KEEP,
+                                ACCOUNT_UNITS_METRIC,
+                                ACCOUNT_UNITS_IMPERIAL,
+                            ],
+                            mode=SelectSelectorMode.LIST,
+                            translation_key=CONF_ACCOUNT_UNITS,
                         )
                     ),
                 }
