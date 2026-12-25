@@ -9,7 +9,11 @@ import pytest
 from homeassistant.const import CONF_DEVICES, CONF_PASSWORD, CONF_TOKEN
 
 from custom_components.catlink.const import (
+    ACCOUNT_UNITS_IMPERIAL,
+    ACCOUNT_UNITS_KEEP,
+    ACCOUNT_UNITS_METRIC,
     CONF_ACCOUNT_ID,
+    CONF_ACCOUNT_UNITS,
     CONF_ALIYUN_CLOUD_KEY,
     CONF_ALIYUN_CLOUD_SECRET,
     CONF_API_BASE,
@@ -1043,3 +1047,146 @@ class TestAccountEvictionRecovery:
         assert devices == [{"id": "d1"}]
         mock_login.assert_called_once()
         assert responses == []
+
+
+UNIT_INFO = "token/user/getUnitInfoByUid"
+UNIT_SETTING = "token/user/unitSetting"
+
+
+def unit_info(weight, temperature) -> dict:
+    """Answer the unit read with these two units."""
+    return {
+        "returnCode": 0,
+        "data": {"unitInfo": {"unitWeight": weight, "unitTemperature": temperature}},
+    }
+
+
+def written(calls) -> list:
+    """Return the units each write sent."""
+    return [
+        (pms["unitWeight"], pms["unitTemperature"])
+        for _, url, pms in calls
+        if url.endswith(UNIT_SETTING)
+    ]
+
+
+class TestAccountUnits:
+    """Tests for applying the units chosen in the options."""
+
+    @pytest.mark.parametrize("option", [None, ACCOUNT_UNITS_KEEP])
+    async def test_keep_sends_nothing(self, account, option) -> None:
+        account._config[CONF_ACCOUNT_UNITS] = option
+        calls = fake_cloud(account, {})
+
+        assert await account.async_apply_units() is False
+        assert calls == []
+
+    async def test_no_session_sends_nothing(self, account) -> None:
+        account._config[CONF_ACCOUNT_UNITS] = ACCOUNT_UNITS_METRIC
+        account._config[CONF_TOKEN] = None
+        calls = fake_cloud(account, {})
+
+        assert await account.async_apply_units() is False
+        assert calls == []
+
+    async def test_ended_session_on_the_read_does_not_sign_in(self, account) -> None:
+        account._config[CONF_ACCOUNT_UNITS] = ACCOUNT_UNITS_METRIC
+        calls = fake_cloud(account, {UNIT_INFO: {"returnCode": 1002}})
+
+        with patch.object(account, "async_login") as login:
+            assert await account.async_apply_units() is False
+
+        login.assert_not_called()
+        assert len(calls) == 1
+
+    async def test_ended_session_on_the_write_does_not_sign_in(
+        self, account
+    ) -> None:
+        account._config[CONF_ACCOUNT_UNITS] = ACCOUNT_UNITS_METRIC
+        calls = fake_cloud(
+            account,
+            {UNIT_INFO: unit_info(1, 1), UNIT_SETTING: {"returnCode": 1002}},
+        )
+
+        with patch.object(account, "async_login") as login:
+            assert await account.async_apply_units() is False
+
+        login.assert_not_called()
+        assert len(calls) == 2
+
+    @pytest.mark.parametrize(
+        ("option", "value"),
+        [(ACCOUNT_UNITS_METRIC, 0), (ACCOUNT_UNITS_IMPERIAL, 1)],
+    )
+    async def test_units_already_set_are_not_written(
+        self, account, option, value
+    ) -> None:
+        account._config[CONF_ACCOUNT_UNITS] = option
+        calls = fake_cloud(account, {UNIT_INFO: unit_info(value, value)})
+
+        assert await account.async_apply_units() is False
+        assert len(calls) == 1
+        assert calls[0][0] == "POST"
+
+    @pytest.mark.parametrize(
+        ("option", "current", "expected"),
+        [
+            (ACCOUNT_UNITS_METRIC, (1, 0), ("0", "0")),
+            (ACCOUNT_UNITS_METRIC, (0, 1), ("0", "0")),
+            (ACCOUNT_UNITS_METRIC, (1, 1), ("0", "0")),
+            (ACCOUNT_UNITS_IMPERIAL, (0, 0), ("1", "1")),
+        ],
+    )
+    async def test_other_units_are_written_once(
+        self, account, option, current, expected
+    ) -> None:
+        account._config[CONF_ACCOUNT_UNITS] = option
+        calls = fake_cloud(
+            account,
+            {UNIT_INFO: unit_info(*current), UNIT_SETTING: {"returnCode": 0}},
+        )
+
+        assert await account.async_apply_units() is True
+        assert written(calls) == [expected]
+        assert [method for method, _, _ in calls] == ["POST", "POST"]
+
+    @pytest.mark.parametrize(
+        "answer",
+        [
+            {"returnCode": 1, "data": unit_info(1, 1)["data"]},
+            {"returnCode": 0, "data": {}},
+            {"returnCode": 0},
+            unit_info("1", "1"),
+            unit_info(1, None),
+            TimeoutError(),
+            ValueError("not JSON"),
+        ],
+    )
+    async def test_unreadable_units_are_not_written(
+        self, account, answer, caplog
+    ) -> None:
+        account._config[CONF_ACCOUNT_UNITS] = ACCOUNT_UNITS_METRIC
+        account.http.request = AsyncMock()
+        if isinstance(answer, Exception):
+            account.http.request.side_effect = answer
+        else:
+            account.http.request.return_value.json = AsyncMock(return_value=answer)
+
+        assert await account.async_apply_units() is False
+        account.http.request.assert_awaited_once()
+        assert "Setting the units of the CatLink Account failed" in caplog.text
+
+    @pytest.mark.parametrize("refusal", [{"returnCode": 1}, ValueError("not JSON")])
+    async def test_refused_write_is_logged(self, account, refusal, caplog) -> None:
+        account._config[CONF_ACCOUNT_UNITS] = ACCOUNT_UNITS_METRIC
+        read, write = MagicMock(), MagicMock()
+        read.json = AsyncMock(return_value=unit_info(1, 1))
+        if isinstance(refusal, Exception):
+            write.json = AsyncMock(side_effect=refusal)
+        else:
+            write.json = AsyncMock(return_value=refusal)
+        account.http.request = AsyncMock(side_effect=[read, write])
+
+        assert await account.async_apply_units() is False
+        warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
+        assert len(warnings) == 1

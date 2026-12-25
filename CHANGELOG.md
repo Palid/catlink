@@ -3,6 +3,7 @@
 ## Unreleased
 
 ### Added
+- Option **Units of the CatLink Account**, under the entry's **Configure**: **Metric (kg, °C)** or **Imperial (lb, °F)** sets the weight and temperature units of the CatLink Account, which the CatLink app shares, each time the entry loads. The default, **Leave as it is**, never touches the Account
 - `catlink.correct_visit` service to change which cat a Scooper Pro Ultra visit is labelled with, and the `catlink_visit_reassigned` event, fired for corrections made with the service or in the phone app
 - Pre-roll for the Scooper Pro Ultra's camera: an option that keeps the last seconds of video and sound in memory, with the camera then streaming around the clock over the LAN, and the `catlink.record_clip` action that writes them and the seconds that follow to an MP4 file. With the option at 0, the default, the camera still streams only on demand. A change of the option takes effect after Home Assistant is restarted
 - `camera_activity` event entity for the Scooper Pro Ultra, fired while the camera streams when its picture changes suddenly, such as when a cat's arrival turns the box's lamp on. After each one the weight and the other live values are read every 5 seconds for 75 seconds

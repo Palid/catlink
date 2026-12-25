@@ -4,9 +4,13 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 from custom_components.catlink.config_flow import _device_label
 from custom_components.catlink.const import (
+    ACCOUNT_UNITS_IMPERIAL,
+    ACCOUNT_UNITS_KEEP,
+    ACCOUNT_UNITS_METRIC,
     CAMERA_CODEC_H264,
     CAMERA_CODEC_H265,
     CONF_ACCOUNT_ID,
+    CONF_ACCOUNT_UNITS,
     CONF_ALIYUN_CLOUD_KEY,
     CONF_ALIYUN_CLOUD_SECRET,
     CONF_API_BASE,
@@ -392,11 +396,47 @@ async def test_options_flow(
     assert result["data"][CONF_UPDATE_INTERVAL] == 300
 
 
+async def test_options_flow_saves_and_prefills_the_account_units(
+    hass: HomeAssistant, enable_custom_integrations, mock_account
+) -> None:
+    """Test the units default to leaving the Account alone and keep a choice."""
+    mock_account.return_value.get_devices = AsyncMock(return_value=[])
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        data={
+            CONF_PHONE_IAC: "86",
+            CONF_PHONE: "13812345678",
+            "api_base": "https://app.catlinks.cn/api/",
+            "password": "testpass",
+        },
+        options={CONF_DEVICE_IDS: [], CONF_UPDATE_INTERVAL: 60},
+        unique_id="86-13812345678",
+    )
+    entry.add_to_hass(hass)
+
+    result = await hass.config_entries.options.async_init(entry.entry_id)
+
+    assert _schema_defaults(result)[CONF_ACCOUNT_UNITS] == ACCOUNT_UNITS_KEEP
+
+    for units in (ACCOUNT_UNITS_METRIC, ACCOUNT_UNITS_IMPERIAL):
+        result = await hass.config_entries.options.async_configure(
+            result["flow_id"], {CONF_ACCOUNT_UNITS: units}
+        )
+
+        assert result["type"] == data_entry_flow.FlowResultType.CREATE_ENTRY
+        assert entry.options[CONF_ACCOUNT_UNITS] == units
+
+        result = await hass.config_entries.options.async_init(entry.entry_id)
+
+        assert _schema_defaults(result)[CONF_ACCOUNT_UNITS] == units
+
+
 async def _options_with_a_pro_ultra(
     hass: HomeAssistant,
     mock_account,
     device_ids: list[str],
     options: dict | None = None,
+    init_input: dict | None = None,
 ) -> dict:
     """Open Configure on an Account owning a Pro Ultra and keep these Devices."""
     mock_account.return_value.get_devices = AsyncMock(
@@ -430,7 +470,11 @@ async def _options_with_a_pro_ultra(
     result = await hass.config_entries.options.async_init(entry.entry_id)
     return await hass.config_entries.options.async_configure(
         result["flow_id"],
-        {CONF_DEVICE_IDS: device_ids, CONF_UPDATE_INTERVAL: 60},
+        {
+            CONF_DEVICE_IDS: device_ids,
+            CONF_UPDATE_INTERVAL: 60,
+            **(init_input or {}),
+        },
     )
 
 
@@ -441,7 +485,11 @@ async def test_options_flow_without_a_pro_ultra_skips_the_camera_step(
     result = await _options_with_a_pro_ultra(hass, mock_account, ["dev1"])
 
     assert result["type"] == data_entry_flow.FlowResultType.CREATE_ENTRY
-    assert result["data"] == {CONF_DEVICE_IDS: ["dev1"], CONF_UPDATE_INTERVAL: 60}
+    assert result["data"] == {
+        CONF_DEVICE_IDS: ["dev1"],
+        CONF_UPDATE_INTERVAL: 60,
+        CONF_ACCOUNT_UNITS: ACCOUNT_UNITS_KEEP,
+    }
 
 
 async def test_options_flow_with_a_pro_ultra_offers_the_camera_codec(
@@ -467,9 +515,27 @@ async def test_options_flow_with_a_pro_ultra_offers_the_camera_codec(
     assert result["data"] == {
         CONF_DEVICE_IDS: ["dev1", "dev-ultra"],
         CONF_UPDATE_INTERVAL: 60,
+        CONF_ACCOUNT_UNITS: ACCOUNT_UNITS_KEEP,
         CONF_CAMERA_CODEC: CAMERA_CODEC_H264,
         CONF_PRE_ROLL_SECONDS: 0,
     }
+
+
+async def test_options_flow_keeps_the_account_units_over_the_camera_step(
+    hass: HomeAssistant, enable_custom_integrations, mock_account
+) -> None:
+    """Test units chosen in the init step are saved after the camera step."""
+    result = await _options_with_a_pro_ultra(
+        hass,
+        mock_account,
+        ["dev1", "dev-ultra"],
+        init_input={CONF_ACCOUNT_UNITS: ACCOUNT_UNITS_METRIC},
+    )
+
+    result = await hass.config_entries.options.async_configure(result["flow_id"], {})
+
+    assert result["type"] == data_entry_flow.FlowResultType.CREATE_ENTRY
+    assert result["data"][CONF_ACCOUNT_UNITS] == ACCOUNT_UNITS_METRIC
 
 
 async def test_options_flow_saves_the_pre_roll_seconds(

@@ -74,10 +74,14 @@
   "options": {
     "step": {
       "init": {
-        "description": "Add or remove devices and configure the refresh interval. Changes take effect after reload.",
+        "description": "Add or remove devices and configure the refresh interval and the units of the CatLink Account. Changes take effect after reload.",
         "data": {
           "device_ids": "Discovered Devices",
-          "update_interval": "Refresh interval"
+          "update_interval": "Refresh interval",
+          "account_units": "Units of the CatLink Account"
+        },
+        "data_description": {
+          "account_units": "Units are a setting of the CatLink Account, the one the CatLink app's unit switch changes. Choose Metric or Imperial and the integration sets weight and temperature on the Account each time the entry loads, so a change made in the app is set back. Leave as it is never touches the Account. Home Assistant's own units do not depend on this; with Imperial, check that the other weight and temperature sensors still show the right numbers."
         },
         "title": "Manage devices"
       },
@@ -95,6 +99,13 @@
     }
   },
   "selector": {
+    "account_units": {
+      "options": {
+        "keep": "Leave as it is (default)",
+        "metric": "Metric (kg, °C)",
+        "imperial": "Imperial (lb, °F)"
+      }
+    },
     "camera_codec": {
       "options": {
         "h265": "H.265, passed through (default)",

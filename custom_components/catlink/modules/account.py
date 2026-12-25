@@ -21,7 +21,9 @@ from homeassistant.util import dt as dt_util
 from ..const import (
     _LOGGER,
     ACCOUNT_ID_PATH,
+    ACCOUNT_UNIT_VALUES,
     CONF_ACCOUNT_ID,
+    CONF_ACCOUNT_UNITS,
     CONF_ALIYUN_CLOUD_KEY,
     CONF_ALIYUN_CLOUD_SECRET,
     CONF_API_BASE,
@@ -431,6 +433,50 @@ class Account:
             params["timezoneId"] = timezone_id
         rsp = await self.request(api, params)
         return rsp.get("data") or {}
+
+    async def get_unit_info(self) -> dict:
+        """Get the units set on the account."""
+        rsp = await self.request(
+            "token/user/getUnitInfoByUid", method="POST", _retried=True
+        )
+        if rsp.get("returnCode") != 0:
+            return {}
+        return (rsp.get("data") or {}).get("unitInfo") or {}
+
+    async def set_units(self, value: int) -> bool:
+        """Set the weight and temperature units of the account."""
+        params = {"unitWeight": str(value), "unitTemperature": str(value)}
+        rsp = await self.request(
+            "token/user/unitSetting", params, "POST", _retried=True
+        )
+        return rsp.get("returnCode") == 0
+
+    async def async_apply_units(self) -> bool:
+        """Set the units chosen in the options; return whether they were written."""
+        try:
+            target = ACCOUNT_UNIT_VALUES.get(self.get_config(CONF_ACCOUNT_UNITS))
+            if target is None or not self.token:
+                return False
+            info = await self.get_unit_info()
+            current = [info.get("unitWeight"), info.get("unitTemperature")]
+            if not all(isinstance(value, int) for value in current):
+                _LOGGER.warning(
+                    "Setting the units of the CatLink Account failed: the current"
+                    " units could not be read"
+                )
+                return False
+            if current == [target, target]:
+                return False
+            if not await self.set_units(target):
+                _LOGGER.warning(
+                    "Setting the units of the CatLink Account failed: the CatLink"
+                    " Cloud did not accept them"
+                )
+                return False
+        except Exception as exc:  # setup must go on whatever the cloud does
+            _LOGGER.warning("Setting the units of the CatLink Account failed: %s", exc)
+            return False
+        return True
 
     async def async_aliyun_channel(self) -> AliyunChannel:
         """Return the Aliyun Channel, opening it lazily on first request."""

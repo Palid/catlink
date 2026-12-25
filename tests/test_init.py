@@ -1,11 +1,14 @@
 """Tests for CatLink integration setup."""
 
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 from custom_components.catlink import async_setup
 from custom_components.catlink.const import (
+    ACCOUNT_UNITS_KEEP,
+    ACCOUNT_UNITS_METRIC,
     CONF_ACCOUNTS,
     CONF_ACCOUNT_ID,
+    CONF_ACCOUNT_UNITS,
     CONF_PHONE,
     CONF_PHONE_IAC,
     DOMAIN,
@@ -44,6 +47,7 @@ def mock_account():
         instance.account_id = ""
         instance.async_check_auth = AsyncMock()
         instance.async_load_sign_in_paused = AsyncMock()
+        instance.async_apply_units = AsyncMock(return_value=False)
         yield mock
 
 
@@ -301,3 +305,89 @@ async def test_async_setup_entry_forwards_all_platforms(
         mock_forward.assert_called_once()
         call_args = mock_forward.call_args
         assert call_args[0][1] == SUPPORTED_DOMAINS
+
+
+@pytest.fixture
+async def setup_with_units(hass, enable_custom_integrations, hass_storage):
+    """Set up an entry against a fake cloud set to imperial units; unload after."""
+    hass_storage["catlink/auth-86-13812345678.json"] = {
+        "version": 1,
+        "data": {"phone": "13812345678", "token": "tok-1"},
+    }
+    calls: list[str] = []
+    entries: list[MockConfigEntry] = []
+    answers = {
+        "token/user/getUnitInfoByUid": {
+            "returnCode": 0,
+            "data": {"unitInfo": {"unitWeight": 1, "unitTemperature": 1}},
+        },
+    }
+
+    async def _request(method, url, **kwargs):
+        api = url.split("/api/")[1]
+        calls.append(api)
+        resp = MagicMock()
+        resp.json = AsyncMock(
+            return_value=answers.get(api, {"returnCode": 0, "data": {}})
+        )
+        return resp
+
+    async def _setup(units: str, **replaced) -> tuple[MockConfigEntry, list[str]]:
+        """Set up the entry with this option and these cloud answers."""
+        answers.update(replaced)
+        entry = MockConfigEntry(
+            domain=DOMAIN,
+            data={CONF_PHONE_IAC: "86", CONF_PHONE: "13812345678", "password": "x"},
+            options={CONF_ACCOUNT_UNITS: units},
+        )
+        entry.add_to_hass(hass)
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done()
+        entries.append(entry)
+        return entry, calls
+
+    with patch(
+        "custom_components.catlink.modules.account.aiohttp_client."
+        "async_create_clientsession",
+        return_value=MagicMock(request=_request),
+    ):
+        yield _setup
+        for entry in entries:
+            assert await hass.config_entries.async_unload(entry.entry_id)
+
+
+DEVICE_LIST = "token/device/union/list/sorted"
+UNIT_APIS = ("token/user/getUnitInfoByUid", "token/user/unitSetting")
+
+
+async def test_setup_writes_the_chosen_units_and_refreshes(setup_with_units) -> None:
+    """Test loading an entry sets the Account's units and reads again."""
+    _, calls = await setup_with_units(ACCOUNT_UNITS_METRIC)
+
+    assert [api for api in calls if api in UNIT_APIS] == list(UNIT_APIS)
+    assert calls.count(DEVICE_LIST) == 2
+    assert calls.index(DEVICE_LIST) < calls.index(UNIT_APIS[0])
+    assert DEVICE_LIST in calls[calls.index(UNIT_APIS[1]) :]
+
+
+async def test_setup_leaving_the_units_sends_neither_request(
+    setup_with_units,
+) -> None:
+    """Test the default never touches the Account."""
+    _, calls = await setup_with_units(ACCOUNT_UNITS_KEEP)
+
+    assert not set(calls) & set(UNIT_APIS)
+    assert calls.count(DEVICE_LIST) == 1
+
+
+async def test_setup_goes_on_when_the_units_cannot_be_read(
+    setup_with_units,
+) -> None:
+    """Test a failing read leaves the entry loaded and writes nothing."""
+    entry, calls = await setup_with_units(
+        ACCOUNT_UNITS_METRIC, **{UNIT_APIS[0]: {"returnCode": 1}}
+    )
+
+    assert entry.state is ConfigEntryState.LOADED
+    assert UNIT_APIS[1] not in calls
+    assert calls.count(DEVICE_LIST) == 1
