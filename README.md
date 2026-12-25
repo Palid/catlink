@@ -265,6 +265,8 @@ Other models keep upstream's behaviour:
 
 The region is discovered automatically. Before signing in, the integration reads the CatLink Cloud's own country-to-server table and signs in on the server it names, trying the other regional servers only if that sign-in fails. The server it finds is stored with the entry, so re-authentication signs in once. Cats and Devices are discovered from the Account; the entry's **Configure** button changes the Devices and the refresh interval later.
 
+**Weight units.** Weights of Cats are reported in kg. A Cat's toilet weight average is converted to kg when the CatLink Cloud names pounds as the unit next to the value. To see pounds, choose lb as the unit in the sensor's own settings, and Home Assistant converts the number.
+
 Adding the integration again for an Account that is already configured, with a different Email or phone number, offers to switch the existing entry over instead of adding a second one.
 
 The sign-in form also has two optional fields, the Aliyun app key and secret. Leave them blank unless the Account owns a Scooper Pro Ultra; for an Account that owns one the form will not save without them, because the Aliyun Channel needs them for live status and cleaning. They are the Aliyun IoT app key and secret that the CatLink Android app uses; this integration does not ship them.

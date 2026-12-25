@@ -8,6 +8,10 @@
 - `camera_activity` event entity for the Scooper Pro Ultra, fired while the camera streams when its picture changes suddenly, such as when a cat's arrival turns the box's lamp on. After each one the weight and the other live values are read every 5 seconds for 75 seconds
 - `read_at` attribute on the Scooper Pro Ultra's `weight` sensor: the time of the last successful read, so that an automation can tell a weight that did not change from one that could not be read. It changes on every successful read, so the sensor now reports a state update each time and a `state` trigger on it without `from` or `to` runs on every read; to trigger on state changes but not on changed attributes, set `to: ~`, or give a `from` or `to`
 
+### Fixed
+- A Cat's toilet weight average was shown in pounds labelled as kg when the CatLink Cloud reports it in pounds. It is now converted to kg when the cloud names pounds as the unit, and left as it is otherwise. Values Home Assistant already recorded stay as recorded; history is not rewritten
+- A unit chosen in a sensor's own settings now converts the value instead of only changing its label. This applies to a Cat's weight and toilet weight average, the feeder's weight and the Scooper's temperature. If you had already chosen another unit for one of them, its number changes at the update: check automations that use it; values already recorded stay as recorded. In installations that use Fahrenheit, the Scooper temperature was shown as the Celsius number labelled °F and is now converted
+
 ### Changed
 - Actions on the Scooper Pro Ultra's camera no longer wait for one another, whether or not a pre-roll is set. On recent Home Assistant versions, a `camera.record` started while another one is running used to record after it; it now fails at once because the stream is already recording
 

@@ -1,8 +1,11 @@
 """Sensor entity for CatLink integration."""
 
+from math import isfinite
+
 from homeassistant.components.sensor import SensorEntity
 from homeassistant.exceptions import HomeAssistantError
 
+from ..helpers import optional_float
 from .base import CatlinkEntity
 
 PRO_ULTRA_DEVICE_TYPE = "VISUAL_PRO_ULTRA"
@@ -10,6 +13,22 @@ PRO_ULTRA_DEVICE_TYPE = "VISUAL_PRO_ULTRA"
 
 class CatlinkSensorEntity(CatlinkEntity, SensorEntity):
     """Sensor entity for CatLink."""
+
+    @property
+    def native_value(self) -> float | None:
+        """Return the value in the native unit."""
+        value = optional_float(self._attr_state)
+        if value is None or not isfinite(value):
+            return None
+        return value
+
+    @property
+    def state(self):
+        """Return the value in the unit of the entity."""
+        if self.unit_of_measurement == self.native_unit_of_measurement:
+            return self._attr_state
+        # CatlinkEntity.state hides the unit conversion of SensorEntity.state.
+        return super(CatlinkEntity, self).state
 
     async def async_add_timing(self, time, **kwargs) -> bool:
         """Add a timed cleaning schedule."""

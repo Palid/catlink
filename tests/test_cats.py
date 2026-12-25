@@ -38,6 +38,12 @@ def cat():
     return Cat(CAT_DATA, SUMMARY, MagicMock())
 
 
+def _cat_with_toilet(weight_avg, **toilet) -> Cat:
+    """Return a cat whose summary has this toilet section."""
+    summary = {"toilet": {"weightAvg": weight_avg, **toilet}}
+    return Cat(CAT_DATA, summary, MagicMock())
+
+
 class TestCat:
     """Tests for Cat."""
 
@@ -96,6 +102,51 @@ class TestCat:
         assert sensors["weight"]["unit"] == UnitOfMass.KILOGRAMS
         assert sensors["avatar"]["entity_picture"] == "https://example.com/zulu.jpg"
         assert sensors["status"]["state_attrs"]()["pet_id"] == "169004"
+
+    @pytest.mark.parametrize(
+        "toilet",
+        [
+            {},
+            {"weightUnitTip": None},
+            {"weightUnitTip": "kg"},
+            {"weightUnitTip": "oz"},
+            {"weightUnitTip": "lbs"},
+            {"weightUnitTip": 1},
+        ],
+    )
+    @pytest.mark.parametrize("weight_avg", [10, 10.0, "10.0", None])
+    def test_toilet_weight_avg_without_a_pounds_tip_is_unchanged(
+        self, toilet, weight_avg
+    ) -> None:
+        cat = _cat_with_toilet(weight_avg, **toilet)
+        assert cat.toilet_weight_avg is weight_avg
+
+    @pytest.mark.parametrize("tip", ["lb", " LB "])
+    @pytest.mark.parametrize(
+        ("weight_avg", "expected"),
+        [
+            (10.0, 4.536),
+            (10, 4.536),
+            ("10.0", 4.536),
+            (0, 0.0),
+            ("0", 0.0),
+            (None, None),
+            ("--", "--"),
+        ],
+    )
+    def test_toilet_weight_avg_in_pounds_is_converted(
+        self, tip, weight_avg, expected
+    ) -> None:
+        cat = _cat_with_toilet(weight_avg, weightUnitTip=tip)
+        assert cat.toilet_weight_avg == expected
+        assert type(cat.toilet_weight_avg) is type(expected)
+
+    def test_toilet_weight_avg_in_pounds_on_the_sensors(self) -> None:
+        cat = _cat_with_toilet(10.0, weightUnitTip="lb")
+        sensors = cat.hass_sensor
+        assert sensors["status"]["state_attrs"]()["toilet_weight_avg"] == 4.536
+        assert sensors["toilet_weight_avg"]["unit"] == UnitOfMass.KILOGRAMS
+        assert cat.weight == 4.7
 
     def test_not_a_device(self, cat) -> None:
         assert not hasattr(cat, "type")

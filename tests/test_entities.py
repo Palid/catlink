@@ -1,9 +1,15 @@
 """Tests for CatLink entity classes."""
 
 from datetime import time
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 from custom_components.catlink.cats import Cat
+from custom_components.catlink.const import (
+    CONF_DEVICE_IDS,
+    CONF_PHONE,
+    CONF_PHONE_IAC,
+    DOMAIN,
+)
 from custom_components.catlink.devices.base import Device
 from custom_components.catlink.devices.litterbox import LitterBox
 from custom_components.catlink.devices.scooper_pro_ultra import ScooperProUltraDevice
@@ -14,11 +20,15 @@ from custom_components.catlink.entities.select import CatlinkSelectEntity
 from custom_components.catlink.entities.sensor import CatlinkSensorEntity
 from custom_components.catlink.entities.switch import CatlinkSwitchEntity
 from custom_components.catlink.entities.time import CatlinkTimeEntity
+from custom_components.catlink.modules.account import Account
 import pytest
+from pytest_homeassistant_custom_component.common import MockConfigEntry
 
-from homeassistant.const import STATE_OFF, STATE_ON
+from homeassistant.const import STATE_OFF, STATE_ON, STATE_UNKNOWN
 from homeassistant.exceptions import HomeAssistantError
+from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.device_registry import DeviceInfo
+from homeassistant.util.unit_system import US_CUSTOMARY_SYSTEM
 
 
 @pytest.fixture
@@ -577,3 +587,125 @@ class TestCatlinkSwitchEntity:
         await entity.async_turn_off()
         assert entity._attr_is_on is False
         mock_turn_off.assert_called_once()
+
+
+@pytest.fixture
+async def setup_sensors(hass, enable_custom_integrations):
+    """Set up an entry with one Cat and one Scooper; unload it afterwards."""
+    entries: list[MockConfigEntry] = []
+
+    async def _setup(toilet: dict, temperature: str = "20") -> None:
+        """Set up the entry with this toilet summary and Scooper temperature."""
+        entry = MockConfigEntry(
+            domain=DOMAIN,
+            data={CONF_PHONE_IAC: "86", CONF_PHONE: "13812345678", "password": "x"},
+            options={CONF_DEVICE_IDS: ["scooper1"]},
+        )
+        entry.add_to_hass(hass)
+        scooper = {
+            "id": "scooper1",
+            "mac": "FF:EE:DD:CC:BB:AA",
+            "deviceName": "Scooper",
+            "deviceType": "SCOOPER",
+        }
+        cat = {"id": "1", "petName": "Mochi", "weight": 4.5, "birthday": 1609459200000}
+        with patch.multiple(
+            Account,
+            async_check_auth=AsyncMock(),
+            get_devices=AsyncMock(return_value=[scooper]),
+            get_cats=AsyncMock(return_value=[cat]),
+            get_cat_summary_simple=AsyncMock(return_value={"toilet": toilet}),
+            request=AsyncMock(
+                return_value={"data": {"deviceInfo": {"temperature": temperature}}}
+            ),
+        ):
+            assert await hass.config_entries.async_setup(entry.entry_id)
+            await hass.async_block_till_done()
+        entries.append(entry)
+
+    with patch(
+        "custom_components.catlink.modules.account.aiohttp_client."
+        "async_create_clientsession"
+    ):
+        yield _setup
+        for entry in entries:
+            assert await hass.config_entries.async_unload(entry.entry_id)
+
+
+def _entity_id(hass, unique_id: str) -> str:
+    return er.async_get(hass).async_get_entity_id("sensor", DOMAIN, unique_id)
+
+
+def _value_and_unit(hass, unique_id: str) -> tuple:
+    state = hass.states.get(_entity_id(hass, unique_id))
+    return state.state, state.attributes.get("unit_of_measurement")
+
+
+async def _choose_unit(hass, unique_id: str, unit: str) -> None:
+    """Choose a unit in the sensor's own settings."""
+    er.async_get(hass).async_update_entity_options(
+        _entity_id(hass, unique_id), "sensor", {"unit_of_measurement": unit}
+    )
+    await hass.async_block_till_done()
+
+
+TOILET_WEIGHT = "CAT_cat-1-toilet_weight_avg"
+CAT_WEIGHT = "CAT_cat-1-weight"
+TEMPERATURE = "SCOOPER_FF:EE:DD:CC:BB:AA-temperature"
+
+
+class TestSensorUnits:
+    """Tests for the unit chosen for a sensor, through a real entity platform."""
+
+    async def test_toilet_weight_avg_is_in_kilograms(
+        self, hass, setup_sensors
+    ) -> None:
+        await setup_sensors({"weightAvg": 10.0, "weightUnitTip": "lb"})
+        assert _value_and_unit(hass, TOILET_WEIGHT) == ("4.536", "kg")
+
+    async def test_chosen_pounds_convert_the_weights(
+        self, hass, setup_sensors
+    ) -> None:
+        await setup_sensors({"weightAvg": 10.0, "weightUnitTip": "lb"})
+        await _choose_unit(hass, TOILET_WEIGHT, "lb")
+        await _choose_unit(hass, CAT_WEIGHT, "lb")
+
+        value, unit = _value_and_unit(hass, TOILET_WEIGHT)
+        assert (float(value), unit) == (pytest.approx(10.0, abs=0.001), "lb")
+        value, unit = _value_and_unit(hass, CAT_WEIGHT)
+        assert (float(value), unit) == (pytest.approx(9.921, abs=0.001), "lb")
+
+    async def test_missing_toilet_weight_avg_is_unknown(
+        self, hass, setup_sensors
+    ) -> None:
+        await setup_sensors({})
+        assert _value_and_unit(hass, TOILET_WEIGHT) == (STATE_UNKNOWN, "kg")
+        await _choose_unit(hass, TOILET_WEIGHT, "lb")
+        assert _value_and_unit(hass, TOILET_WEIGHT) == (STATE_UNKNOWN, "lb")
+
+    @pytest.mark.parametrize(
+        ("temperature", "expected"),
+        [
+            ("20", "68.0"),
+            ("-", STATE_UNKNOWN),
+            ("nan", STATE_UNKNOWN),
+            ("inf", STATE_UNKNOWN),
+        ],
+    )
+    async def test_temperature_in_a_fahrenheit_installation(
+        self, hass, setup_sensors, temperature, expected
+    ) -> None:
+        hass.config.units = US_CUSTOMARY_SYSTEM
+        await setup_sensors({}, temperature)
+        assert _value_and_unit(hass, TEMPERATURE) == (expected, "°F")
+
+    @pytest.mark.parametrize("temperature", ["20", "-"])
+    async def test_temperature_in_the_native_unit_is_the_cloud_value(
+        self, hass, setup_sensors, temperature
+    ) -> None:
+        await setup_sensors({}, temperature)
+        assert _value_and_unit(hass, TEMPERATURE) == (temperature, "°C")
+
+    async def test_birthday_is_unchanged(self, hass, setup_sensors) -> None:
+        await setup_sensors({})
+        assert _value_and_unit(hass, "CAT_cat-1-birthday") == ("2021-01-01", None)
